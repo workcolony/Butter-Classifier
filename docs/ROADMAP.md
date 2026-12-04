@@ -2,7 +2,7 @@
 
 Living backlog of planned work. Phases 1–6 are complete; see [`LUP-ADAPTATION-PLAN.md`](LUP-ADAPTATION-PLAN.md) for shipped history.
 
-Last updated: 2026-12-03 (19 items; added #18 stem separation, #19 alternate analysis engine)
+Last updated: 2026-12-03 (#13 Spec settings + #15 Stereo/live OVER/BANDS/FEAT shipped; #19 hybrid deferred)
 
 ---
 
@@ -13,10 +13,10 @@ flowchart TD
     A[12 Tag layout bug] --> B[8–11 Tempo/key + FX UI]
     B --> C[1 Zero-crossing snap]
     C --> L[19 Onset fix + alt engine]
-    L --> D[2 Tag suggestions L1+L2]
+    L --> S[13+15 Spec Stereo live OVER]
+    S --> D[2 Tag suggestions L1+L2]
     D --> E[3 Library Phase A]
-    E --> F[13 Spectrogram v1]
-    F --> G[4 Script editor]
+    E --> G[4 Script editor]
     G --> H[5 pygmu worker]
     H --> I[14 MIDI keyboard]
     I --> K[18 Stem separation]
@@ -25,27 +25,25 @@ flowchart TD
 
 | Priority | # | Item | Effort |
 |----------|---|------|--------|
-| Now | 12 | Tag controls alignment bug | ~15 min |
-| Next | 8–11 | Tempo/key + FX coupling *(implemented 2026-12-03, uncommitted)* | done |
-| Soon | 1 | Zero-crossing snap | ~1–2 days |
-| Soon | 19 | Lite engine + Timbre/Pitch Glass shipped; hybrid refine still open | ~1–2 days left |
-| Then | 2 | Tag suggestions (instrument + genre) | ~1 week |
-| Medium | 3, 7, 13, 15, 16 | Library feel, add-folder verify, spectrogram, stereo overlay, Get Info | varies |
+| Done | 12 | Tag controls alignment bug | done |
+| Done | 8–11 | Tempo/key + FX coupling | done |
+| Done | 1 | Zero-crossing snap | done |
+| Done | 19 | Lite engine + Timbre/Pitch Glass; hybrid deferred | done |
+| Done | 13+15 | Spec settings, Stereo BASE, live OVER suite, BANDS/FEAT | done |
+| Next | 2 | Tag suggestions (instrument + genre) | ~1 week |
+| Medium | 3, 7, 16 | Library feel, add-folder verify, Get Info | varies |
 | Later | 4, 5, 6, 14, 17, 18 | Script editor, pygmu, Tag Zones, MIDI keyboard, audio→MIDI transcription, stem separation | larger |
 
 ---
 
-## 1. Zero-crossing snap
+## 1. Zero-crossing snap *(shipped 2026-12-03)*
 
-**What:** Snap playhead, onsets, selection edges, and loop points to the nearest zero crossing on commit (not during playback).
+**What:** Snap playhead, **edited** onsets, selection edges, and loop points to the nearest zero crossing on commit (not during playback). Analyzer onsets already refine to an attack ZC separately.
 
-**Why:** The editor already has all interaction points (`WaveformView`, loop drag, `addOnset`, selection). The gap is sample-accurate data — `WaveformData` only has min/max display bins.
-
-**Approach:**
-1. Add `ZeroCrossingIndex` — decode mono PCM once (or cache alongside waveform load), scan for crossings in a ±2–8 ms window.
-2. Expose `snapTime(_:direction:)` that picks nearest crossing; for loops, prefer matching crossing direction at start/end.
-3. Hook on **mouseup / commit** in classify mode, trim selection, and seek — not on every playhead tick.
-4. Settings toggle + Option bypass.
+**Shipped:**
+1. `ZeroCrossingIndex` + cache — mono PCM decode, ±6 ms nearest (loop ends match start polarity).
+2. Commit hooks in `WaveformView` (add/drag onset, seek, selection, loop) and `DetailPane` Add Onset.
+3. Settings → Editor → “Snap edits to zero crossings” (default on); Option bypasses.
 
 **Effort:** ~1–2 days. Self-contained, no new dependencies.
 
@@ -158,7 +156,7 @@ flowchart TD
 
 ---
 
-## 8–11. Tempo, key, and playback FX coupling *(implemented 2026-12-03, uncommitted)*
+## 8–11. Tempo, key, and playback FX coupling *(shipped 2026-12-03)*
 
 Grouped workstream — items 8–11 belong together.
 
@@ -182,7 +180,7 @@ BPM/Key fields commit via Return: save overrides and back-solve rate/pitch from 
 
 ---
 
-## 12. Tag controls alignment bug *(fixed 2026-12-03, uncommitted)*
+## 12. Tag controls alignment bug *(fixed 2026-12-03)*
 
 **Symptom:** When a file has no tags, the "add tags" field and Add/Pick/Suggest buttons appear on the left. With tags present, they appear on the right. They should always stay on the right.
 
@@ -202,30 +200,26 @@ HStack(alignment: .top, spacing: 8) {
 
 ---
 
-## 13. Spectrogram waveform mode
+## 13. Spectrogram waveform mode *(shipped 2026-12-03)*
 
-**Status:** Mel STFT v1 shipped 2026-07-23 (`STFTSpectrogram`, `.stf` cache). Resonate (François ICMC 2025) mothballed in `ResonateSpectrogram.swift` for reference. Remaining: settings panel + LOD controls.
+**Status:** Mel STFT + gear sheet. Resonate mothballed in `ResonateSpectrogram.swift`.
 
-**What:** `WaveformMode.spectrogram` with a settings panel similar to LUP's spectrogram settings.
+**What:** `WaveformMode.spectrogram` with UserDefaults `SpectrogramSettings` (FFT, window, overlap, Mel bands, dB range, peak-relative vs absolute, HQ long-file).
 
-**Shipped defaults:**
+**Defaults:**
 
 | Setting | Value |
 |---------|---------|
 | Type | Regular STFT (Accelerate) |
-| FFT size | 2048 |
-| Window | Blackman |
-| Time overlap | 4× (hop 512; 1024 above 90 s) |
-| Frequency scale | Mel (96 bands) |
+| FFT size | 2048 (512–4096) |
+| Window | Blackman (Hann / Hamming / Rectangular) |
+| Overlap | 4× (2× / 8×); coarsened above 90 s unless HQ |
+| Frequency scale | Mel (24–128 bands) |
 | Color map | Per waveform theme |
-| Amplitude range | −80 … 0 dB (peak-relative) |
-| Cache | `.stf` sidecar next to sample |
+| Amplitude | Peak-relative or absolute dBFS; range −60…−120 |
+| Cache | `.stf` STF2 fingerprint-invalidated |
 
-**Still todo:**
-1. `SpectrogramSettings` struct (UserDefaults-backed, like waveform themes).
-2. Settings sheet (gear menu on mode picker).
-3. LOD: decimate bins/time for files > 90 s unless high-quality is forced; cache size cap.
-4. Optional: absolute dB floor (−120), window/FFT pickers.
+**Shipped:** `SpectrogramSettings` + Spec gear sheet; cache invalidates when settings fingerprint changes.
 
 ---
 
@@ -444,7 +438,7 @@ Output folder: `<name>_stems/` beside the source (mirrors `<name>_slices/`), fil
 - **Two visual tint modes:** keep Butter's harmonic `chroma_smooth` as **Pitch**, add a lite-style band-energy/RMS series as **Timbre**. Both live in the sidecar; the waveform mode picker chooses.
 - **Separate lite copies.** Butter gets its own port of `LiteAnalysis.cpp` so it can be tuned for desktop/library use without affecting the SSP build. Note the SSP commit it was forked from.
 
-### Phase 1 — Butter onset fix *(implemented, uncommitted)*
+### Phase 1 — Butter onset fix *(shipped)*
 
 `audio_analyzer.py`: `OnsetRate` now gets its own 44.1 kHz copy resampled from the **native-rate** file (keeps the highs its HFC detector needs; no more ×2 rescale or `+0.005` fudge). New `refine_onsets()` moves each onset to the start of its attack at sample resolution (1 ms envelope, 10% floor→peak rise, 1 ms pre-roll, search clamped between neighbours). `BeatsLoudness` / swing / `onset_infos` use the refined times.
 
@@ -464,7 +458,7 @@ Notes:
 - The "vs attack" score is unreliable on dense/reverberant files (MPC AIF, jazz drums, pad, vocal, flute): when the envelope never drops below 20% of peak, it runs to its window edge. Every engine scores badly there; treat those rows as noise.
 - One-shots starting at t≈0 (snare, guitar) correctly have no interior onsets in Butter; lite fires 2–4 onsets on their decay.
 
-### Phase 1b — Onset density + Leveled scan mode *(implemented, uncommitted)*
+### Phase 1b — Onset density + Leveled scan mode *(shipped)*
 
 **Analyze menu → Onset Scan** (Standard / Leveled) and **Onset Density** (Relax · Loose · Med · Tight · Busy; default Standard + Med). Passed to the worker as `onset_mode` / `density`, recorded in the YAML, also available as `--onset-mode` / `--density` on the CLI.
 
@@ -484,7 +478,7 @@ The first untuned leveled pass fired on wobble (drone 186 onsets, flute 188 at M
 
 **Known gap:** slow attacks still land late — 80–150 ms swells come out 20–47 ms after the true start, because the refine threshold sits above the previous note's tail. Next lever: backtrack to where the band's rise *begins* (slope onset) instead of a fraction of floor→peak.
 
-### Phase 2 — Lite engine in Butter *(implemented, uncommitted)*
+### Phase 2 — Lite engine in Butter *(shipped)*
 
 **Analyze menu → Engine:**
 
@@ -506,12 +500,12 @@ The first untuned leveled pass fired on wobble (drone 186 onsets, flute 188 at M
 **Status:** Shipped 2026-12-03 (UI + writers). Re-analyze samples to get true `timbre_smooth` from Butter; older sidecars synthesize from rms/centroids, and lite mirrors band-energy into both keys.
 
 1. ~~Butter writes a `timbre_smooth` series (lite-style band energy → hue, RMS → lightness) next to `chroma_smooth`; lite writes both keys (band-energy series).~~
-2. ~~Waveform mode picker: **Glass** (Pitch) + **Timbre** (SSP-style soft wash); Ribbon has a Pitch/Timbre tint toggle. Pitch falls back to Timbre when `chroma_smooth` is flat (drums).~~
+2. ~~Waveform mode picker: **Glass** (Pitch) + **Timbre** (SSP-style soft wash); **Rib·P** / **Rib·T** as separate BASE modes (no secondary tint picker). Pitch Glass falls back to Timbre when `chroma_smooth` is flat (drums).~~
 3. Consider finer hop for `rms` / centroid display series in Butter (46 ms today) so Glass shading matches lite.
 
-### Phase 4 *(optional)* — Hybrid
+### Phase 4 *(deferred / skipped)* — Hybrid
 
-Butter scalars/MFCC/chroma/tag bands + lite onsets and series in one sidecar. Only if Phases 1–3 leave a visible gap.
+Butter scalars/MFCC/chroma/tag bands + lite onsets **and** lite series in one sidecar. Skipped for now — Lite + Butter (lite onsets + full Butter analysis → `butter+lite`) already covers the useful hybrid. Revisit only if Timbre/Pitch still feel thin after re-analyze.
 
 **Re-run the A/B:** `Runtime/python/bin/python3 scripts/ab_onsets.py --baseline <old audio_analyzer.py> FILE...` (`--make-synthetic OUT.wav` writes a file with known onsets).
 
@@ -519,7 +513,7 @@ Butter scalars/MFCC/chroma/tag bands + lite onsets and series in one sidecar. On
 
 - Lite writes `sample_rate: 48000.0` (float); `AnalysisResult` reads `sample_rate as? Int` → nil. Fix the reader to accept floats (or the writer to emit ints).
 - `srdp_harness analyze` passes a fixed 48 kHz to `analyzeLite` — fine on SSP (loader resamples), must use the file's real rate in Butter.
-- Lite refuses to overwrite a "rich" Butter sidecar unless OVR is on; Butter must honor the inverse (don't silently replace an `srdp-lite` sidecar the SSP owns) or at least warn.
+- Lite refuses to overwrite a "rich" Butter sidecar unless OVR is on; Butter honors the inverse: Analyze skips any existing sidecar (`srdp-lite` / `butter` / `butter+lite` / unknown) and logs `skipped …; Re-analyze to replace`. Only Re-analyze (`force`) replaces, with a `replacing … → …` log line.
 
 **Effort:** Phase 1 done; lite port + engine picker ~2–3 days; Timbre/Pitch modes ~1–2 days; hybrid ~2 days if needed.
 
@@ -533,7 +527,7 @@ Butter scalars/MFCC/chroma/tag bands + lite onsets and series in one sidecar. On
 
 ## 20. Human Interface refinements
 
-**Shipped (2026-12-03, uncommitted):**
+**Shipped (2026-12-03):**
 - **Tune Onsets panel** — toggle on the Classify row opens an "Analysis settings" strip (Engine, Standard/Leveled, Relax…Busy, Re-analyze File, provenance label "Current: Lite · Med · settings differ"). Changing a setting previews onsets live as dashed lines (Lite in-app ~50 ms; Butter via a worker `onsets_only` request ~0.1 s); Keep re-analyzes and saves, Revert discards. Closes when another sample is selected. Same settings as batch analysis.
 - **Onset flash** during playback (time-derived, high-contrast core + wash + edge caps) to spot onsets that don't match the audio.
 - Playhead always contrasts with onset markers (auto-picked per theme).
@@ -550,53 +544,18 @@ Butter scalars/MFCC/chroma/tag bands + lite onsets and series in one sidecar. On
 
 ---
 
-## 15. Stereo overlay waveform mode
+## 15. Stereo overlay + live OVER + BANDS/FEAT *(shipped 2026-12-03)*
 
-**What:** A waveform view that draws **L** and **R** on the same canvas as semi-transparent fills in two distinct colors. Where both channels overlap (mono or correlated signal), the colors blend into a third mixed hue. Where one channel dominates, that channel's color shows through — making stereo width, hard-panned content, and phase issues visible at a glance.
+**What shipped:**
 
-**Visual model:**
+1. **Stereo BASE (`L·R`)** — independent L/R envelopes from `.wfc2` cache; cyan/magenta-style theme colors blend where channels overlap. Mono files draw identical L/R → uniform blend.
+2. **Live OVER suite** — SSP-style overlays via Live menu + ⌘[ / ⌘]: WIGG, RTA, OCT, FALL, VUH/VUV, PHAS, WIDE, BAL, SPLT, PERS, ENV, CRST, BEAT, FLASH. `LiveSpectrumAnalyzer` mirrors SSP Spectrum Need* + painters. Toolbar peak meters stay.
+3. **Output-tap meters** — live overlays + VU read post–`AVAudioUnitTimePitch` mixer tap so rate/pitch changes show in RTA/freq views (file peek only as fallback before the first tap buffer).
+4. **FLASH** — soft additive wash on onset (not invert); short ~70 ms flash.
+5. **BANDS / FEAT** — BASE modes from analysis YAML series (need Analyze).
+6. **Rib·P / Rib·T** — Ribbon Pitch and Ribbon Timbre as separate BASE modes (no secondary tint picker).
 
-| Signal | What you see |
-|--------|--------------|
-| Mono / identical L+R | Uniform blended color (color₁ + color₂ at ~50% opacity each) |
-| Hard left | Mostly color₁ (L) |
-| Hard right | Mostly color₂ (R) |
-| Out-of-phase / wide stereo | Alternating or mottled L/R colors within a bin |
-| Silence | Background only |
-
-**Current state:** `WaveformLoader` downmixes all channels to mono before binning (`WaveformData` is a single min/max pair per bin). `WaveformCanvas.drawClassicWaveform` draws one envelope. Peak meters already expose separate L/R levels in `AudioPlayer` / `PeakMeterView`.
-
-**Approach:**
-
-1. **Per-channel waveform data**
-   - Extend cache format (`.wfc` / `.wfx`) or add `.wfc2` with `{ left: WaveformData, right: WaveformData }`.
-   - `WaveformLoader.loadStereo(url:)` — bin L and R independently (reuse existing `bin()` logic per channel; for mono files, duplicate L into R or draw single channel centered).
-   - `WaveformCache` loads/stores stereo pairs alongside existing mono caches.
-
-2. **New mode**
-   - Add `WaveformMode.stereoOverlay` (label: "Stereo" or "L/R") to the mode picker alongside Original, Supersample, Glass, etc.
-   - `WaveformRenderModel` gains optional `leftWaveform` / `rightWaveform` (or `stereo: StereoWaveformData?`).
-
-3. **Drawing**
-   - In `WaveformCanvas`, draw R envelope first, then L (or vice versa) with `.color(leftColor.opacity(0.45))` and `.color(rightColor.opacity(0.45))`.
-   - Use **source-over compositing** so overlap naturally produces the blend.
-   - Optional thin stroke on top for readability at high zoom (reuse theme stroke colors).
-
-4. **Colors**
-   - Default pair: e.g. cyan (L) + magenta (R) → white-ish blend when mono; or theme-derived L/R from `WaveformColorTheme` (add `stereoLeft` / `stereoRight` to `ResolvedWaveformTheme`).
-   - Respect existing theme picker; Snapper-style themes could use accent + complement.
-
-5. **Interaction**
-   - All existing editor interactions unchanged (playhead, selection, loop, onsets use time axis only — same bin count as mono).
-   - Mono files: both envelopes identical → uniform blend (validates the "mono = blended color" expectation).
-
-6. **Performance**
-   - Same bin count as classic waveform; only draw cost is 2× fill passes. `.drawingGroup()` cache already used in `WaveformCanvas`.
-   - No analysis YAML required — works on any file, like Original/Supersample.
-
-**Effort:** ~1–2 days. Mostly loader/cache extension + one new draw path. Natural companion to #13 (spectrogram) as another waveform display mode.
-
-**Key files:** `WaveformLoader.swift`, `WaveformData.swift` (or new `StereoWaveformData`), `WaveformCache.swift`, `WaveformMode.swift`, `WaveformCanvas.swift`, `WaveformColorTheme.swift`.
+**Key files:** `WaveformLoader.swift`, `WaveformCache.swift` (`.wfc2`), `WaveformMode.swift`, `WaveformCanvas.swift`, `WaveformColorTheme.swift`, `LiveSpectrumAnalyzer.swift`, `AudioPlayer.swift`, `WaveformView.swift`, `DetailPane.swift`.
 
 ---
 
@@ -716,18 +675,17 @@ From original plan — larger bets, not prioritized:
 ## Suggested implementation order
 
 1. **#12** Tag layout bug (done)
-2. **#8–11** Tempo/key + FX UI (done 2026-12-03)
-3. **#1** Zero-crossing snap
-4. **#19** Onset timing fix (done) → lite engine picker → Timbre/Pitch tint modes
-5. **#2** Tag suggestions L1+L2
-6. **#3** Library Phase A
-7. **#13** Spectrogram v1
-8. **#15** Stereo overlay waveform
-9. **#16** Get Info metadata inspector
-10. **#4** Script editor Tier A+B
-11. **#5** pygmu audit + worker
-12. **#6** Tag Zones decision (after #2)
-13. **#14** MIDI keyboard v0 → v3
-14. **#18** Stem separation Phase A (SCNet bundled)
-15. **#17** MuScriptor transcription Phase A → D (see integration plan)
-16. **#7** Verify add-folder UX
+2. **#8–11** Tempo/key + FX UI (done)
+3. **#1** Zero-crossing snap (done)
+4. **#19** Onset timing fix → lite engine → Timbre/Pitch (done; hybrid deferred)
+5. **#13 + #15** Spec settings, Stereo BASE, live OVER, BANDS/FEAT (done)
+6. **#2** Tag suggestions L1+L2 ← next
+7. **#3** Library Phase A
+8. **#16** Get Info metadata inspector
+9. **#4** Script editor Tier A+B
+10. **#5** pygmu audit + worker
+11. **#6** Tag Zones decision (after #2)
+12. **#14** MIDI keyboard v0 → v3
+13. **#18** Stem separation Phase A (SCNet bundled)
+14. **#17** MuScriptor transcription Phase A → D (see integration plan)
+15. **#7** Verify add-folder UX

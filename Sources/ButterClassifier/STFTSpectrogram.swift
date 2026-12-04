@@ -2,32 +2,33 @@ import Foundation
 import Accelerate
 
 /// Mel spectrogram via windowed STFT (Accelerate vDSP) + triangular Mel filterbank.
-/// Defaults align with ROADMAP #13: FFT 2048, Blackman, 4× overlap, Mel scale.
 enum STFTSpectrogram {
-    static let fftSize = 2048
-    /// 4× time overlap → hop = fftSize / 4.
-    static let defaultHopSamples = 512
-    /// Coarser hop for long clips; still upsampled for drawing.
-    static let longFileHopSamples = 1024
     static let longFileSeconds: Double = 90
-    static let defaultBandCount = 96
     static let fMinHz: Double = 32.7
     static let fMaxCapHz: Double = 16_000
-    /// Floor relative to peak power when converting to dB.
-    static let dynamicRangeDB: Float = 80
 
-    static func compute(url: URL) throws -> SpectrogramData {
+    static func compute(url: URL, settings: SpectrogramSettings = .load()) throws -> SpectrogramData {
         let decoded = try SpectrogramSupport.decodeMono(url: url)
         guard decoded.frameCount > 0 else { return .empty }
 
+        let fftSize = settings.fftSize.rawValue
+        let baseHop = max(1, fftSize / settings.overlap.hopDivisor)
         let duration = Double(decoded.frameCount) / decoded.sampleRate
-        let hop = duration > longFileSeconds ? longFileHopSamples : defaultHopSamples
+        let hop: Int = {
+            if settings.highQuality { return baseHop }
+            // Coarsen long files by ~2× unless HQ is forced.
+            return duration > longFileSeconds ? max(1, baseHop * 2) : baseHop
+        }()
         let fMax = min(fMaxCapHz, decoded.sampleRate * 0.5 * 0.98)
         let native = stftMel(
             samples: decoded.samples,
             sampleRate: decoded.sampleRate,
+            fftSize: fftSize,
             hopSamples: hop,
-            bandCount: defaultBandCount,
+            bandCount: settings.melBands.rawValue,
+            dynamicRangeDB: settings.dynamicRangeDB.floatValue,
+            windowKind: settings.window,
+            amplitudeScale: settings.amplitudeScale,
             fMin: fMinHz,
             fMax: fMax
         )
@@ -36,17 +37,36 @@ enum STFTSpectrogram {
 
     // MARK: - STFT + Mel
 
+    private static func makeWindow(kind: SpectrogramSettings.Window, fftSize: Int) -> [Float] {
+        var window = [Float](repeating: 0, count: fftSize)
+        switch kind {
+        case .blackman:
+            vDSP_blkman_window(&window, vDSP_Length(fftSize), 0)
+        case .hann:
+            vDSP_hann_window(&window, vDSP_Length(fftSize), Int32(vDSP_HANN_NORM))
+        case .hamming:
+            vDSP_hamm_window(&window, vDSP_Length(fftSize), 0)
+        case .rectangular:
+            for i in 0..<fftSize { window[i] = 1 }
+        }
+        return window
+    }
+
     private static func stftMel(
         samples: [Float],
         sampleRate: Double,
+        fftSize: Int,
         hopSamples: Int,
         bandCount: Int,
+        dynamicRangeDB: Float,
+        windowKind: SpectrogramSettings.Window,
+        amplitudeScale: SpectrogramSettings.AmplitudeScale,
         fMin: Double,
         fMax: Double
     ) -> SpectrogramData {
         let frameCount = samples.count
         let hop = max(1, hopSamples)
-        guard frameCount > 0, bandCount > 0, sampleRate > 0 else { return .empty }
+        guard frameCount > 0, bandCount > 0, sampleRate > 0, fftSize >= 256 else { return .empty }
 
         let log2n = vDSP_Length(log2(Double(fftSize)))
         guard let setup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2)) else {
@@ -54,8 +74,7 @@ enum STFTSpectrogram {
         }
         defer { vDSP_destroy_fftsetup(setup) }
 
-        var window = [Float](repeating: 0, count: fftSize)
-        vDSP_blkman_window(&window, vDSP_Length(fftSize), 0)
+        let window = makeWindow(kind: windowKind, fftSize: fftSize)
 
         let nBins = fftSize / 2 + 1
         let filterbank = melFilterbank(
@@ -104,7 +123,6 @@ enum STFTSpectrogram {
                     )
                     vDSP_fft_zrip(setup, &split, 1, log2n, FFTDirection(FFT_FORWARD))
 
-                    // Packed real FFT: real[0]=DC, imag[0]=Nyquist.
                     spectrum[0] = realBuf[0] * realBuf[0]
                     spectrum[fftSize / 2] = imagBuf[0] * imagBuf[0]
                     for i in 1..<(fftSize / 2) {
@@ -115,7 +133,6 @@ enum STFTSpectrogram {
                 }
             }
 
-            // Scale to power spectral density-ish (window energy); relative peak dB later.
             let scale = 1.0 / Float(fftSize)
             for i in 0..<nBins {
                 spectrum[i] *= scale
@@ -140,11 +157,16 @@ enum STFTSpectrogram {
             pos += hop
         }
 
-        let peak = max(globalMax, 1e-20)
         let minDB = -dynamicRangeDB
         var maxDB: Float = minDB
+        let ref: Float = {
+            switch amplitudeScale {
+            case .peakRelative: return max(globalMax, 1e-20)
+            case .absolute: return 1.0 // power already ~|X|^2 / N; treat as relative to full-scale
+            }
+        }()
         for i in 0..<(outFrame * bandCount) {
-            let db = 10 * log10(Double(powers[i] / peak) + 1e-20)
+            let db = 10 * log10(Double(powers[i] / ref) + 1e-20)
             let clipped = Float(max(Double(minDB), min(0, db)))
             powers[i] = clipped
             if clipped > maxDB { maxDB = clipped }
@@ -163,7 +185,6 @@ enum STFTSpectrogram {
         )
     }
 
-    /// Triangular Mel filterbank weights `[band][fftBin]`.
     private static func melFilterbank(
         sampleRate: Double,
         nFFT: Int,

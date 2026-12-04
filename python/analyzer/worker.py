@@ -39,6 +39,22 @@ def warm_up():
             audio_analyzer.analyze_file(path, onset_mode="leveled")
 
 
+def _peek_analyzer(yaml_path):
+    """Read the top-level analyzer: field without a full YAML parse."""
+    try:
+        with open(yaml_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("analyzer:"):
+                    value = line.split(":", 1)[1].strip().strip("\"'")
+                    return value or None
+                # Stop after the scalar header region; analyzer is near the top for lite/Butter.
+                if line.startswith("onset_infos:") or line.startswith("rms:") or line.startswith("chroma"):
+                    break
+    except OSError:
+        return None
+    return None
+
+
 try:
     warm_up()
 except Exception as e:  # a failed warm-up only costs speed
@@ -63,7 +79,19 @@ for line in sys.stdin:
             print("<<<BC_DONE>>> " + json.dumps({"path": path, "ok": True, "onsets": onsets}), flush=True)
             continue
         yaml_path = path + ".yaml"
-        if req.get("force") and os.path.exists(yaml_path):
+        previous_analyzer = None
+        if os.path.exists(yaml_path):
+            previous_analyzer = _peek_analyzer(yaml_path)
+            if not req.get("force"):
+                # Analyze never overwrites; Re-analyze passes force=true.
+                name = os.path.basename(path)
+                label = previous_analyzer or "unknown"
+                print(f"skipped {name}: existing {label} sidecar; Re-analyze to replace", flush=True)
+                print("<<<BC_DONE>>> " + json.dumps({
+                    "path": path, "ok": True, "skipped": True, "existing_analyzer": label,
+                }), flush=True)
+                continue
+            # App already logged replace intent; worker just clears for rewrite.
             os.remove(yaml_path)
         if not os.path.exists(yaml_path):
             audio_analyzer.process_audio_file(
@@ -76,6 +104,8 @@ for line in sys.stdin:
                 onset_times=req.get("onsets"),
             )
         result = {"path": path, "ok": os.path.exists(yaml_path)}
+        if previous_analyzer and req.get("force"):
+            result["replaced_analyzer"] = previous_analyzer
     except Exception as e:  # keep the worker alive no matter what
         result = {"path": path, "ok": False, "error": f"{type(e).__name__}: {e}"}
     sys.stdout.flush()

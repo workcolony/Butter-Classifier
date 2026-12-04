@@ -8,6 +8,7 @@ struct SettingsView: View {
     @AppStorage(AnalysisSettings.onsetDensityKey) private var onsetDensity = AnalysisSettings.OnsetDensity.med.rawValue
     @AppStorage(AnalysisSettings.reanalyzeReplacesEditedOnsetsKey) private var replacesEditedOnsets = true
     @AppStorage("parallelWorkers") private var parallelWorkers = 0
+    @AppStorage("snapToZeroCrossings") private var snapToZeroCrossings = true
 
     var body: some View {
         Form {
@@ -38,6 +39,15 @@ struct SettingsView: View {
                 Text("Performance")
             } footer: {
                 Text("Up to \(AnalysisSettings.safeMaxParallelWorkers) on this Mac. Each analyzer worker uses roughly 600–800 MB.")
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                Toggle("Snap edits to zero crossings", isOn: $snapToZeroCrossings)
+            } header: {
+                Text("Editor")
+            } footer: {
+                Text("On commit, onset / selection / loop / seek times move to the nearest zero crossing (±6 ms). Hold Option to place exactly.")
                     .foregroundStyle(.secondary)
             }
 

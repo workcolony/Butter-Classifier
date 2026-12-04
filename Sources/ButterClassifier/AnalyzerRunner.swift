@@ -15,6 +15,8 @@ final class AnalyzerRunner: ObservableObject {
         var liteOnsets: [Double]? = nil
         /// Onset-tuner preview: the worker returns onsets and writes nothing.
         var previewID: UUID? = nil
+        /// Optional log line after a successful write (e.g. sidecar replace note).
+        var logNote: String? = nil
     }
 
     @Published private(set) var isRunning = false
@@ -90,7 +92,32 @@ final class AnalyzerRunner: ObservableObject {
             consecutiveStartupDeaths = 0
         }
         let fm = FileManager.default
-        let work = files.filter { $0.force || !fm.fileExists(atPath: $0.path + ".yaml") }
+        let writing = SidecarOwnership.Analyzer(engine: AnalysisSettings.engine)
+        var work: [FileTask] = []
+        for task in files {
+            let yamlPath = task.path + ".yaml"
+            let name = (task.path as NSString).lastPathComponent
+            if task.force {
+                if let previous = SidecarOwnership.peekAnalyzer(yamlPath: yamlPath), previous != writing {
+                    var noted = task
+                    noted.logNote = SidecarOwnership.replaceMessage(
+                        fileName: name,
+                        previous: previous,
+                        writing: writing
+                    )
+                    work.append(noted)
+                } else {
+                    work.append(task)
+                }
+                continue
+            }
+            if fm.fileExists(atPath: yamlPath) {
+                let existing = SidecarOwnership.peekAnalyzer(yamlPath: yamlPath) ?? .unknown
+                appendLog(SidecarOwnership.skipMessage(fileName: name, existing: existing) + "\n")
+                continue
+            }
+            work.append(task)
+        }
         guard !work.isEmpty else { return }
 
         totalInBatch += work.count
@@ -103,8 +130,17 @@ final class AnalyzerRunner: ObservableObject {
             pending.append(contentsOf: full)
         case .lite:
             runLite(full, writesSidecar: true) { task in
-                try LiteAnalyzer.writeSidecar(path: task.path, density: density)
-                return task
+                let outcome = try LiteAnalyzer.writeSidecar(
+                    path: task.path,
+                    density: density,
+                    force: task.force
+                )
+                switch outcome {
+                case .skipped(let existing):
+                    throw SidecarOwnership.SkipError(existing: existing)
+                case .wrote:
+                    return task
+                }
             }
         case .liteButter:
             runLite(full, writesSidecar: false) { task in
@@ -184,9 +220,13 @@ final class AnalyzerRunner: ObservableObject {
         liteJobs -= 1
         let name = (task.path as NSString).lastPathComponent
         switch (writesSidecar, result) {
-        case (true, .success):
+        case (true, .success(let done)):
+            if let note = done.logNote { appendLog(note + "\n") }
             completedInBatch += 1
-            onFileFinished?(task.path)
+            onFileFinished?(done.path)
+        case (true, .failure(let error as SidecarOwnership.SkipError)):
+            appendLog(SidecarOwnership.skipMessage(fileName: name, existing: error.existing) + "\n")
+            completedInBatch += 1
         case (true, .failure(let error)):
             appendLog("[lite] ERROR: \(name): \(error.localizedDescription)\n")
             completedInBatch += 1
@@ -355,6 +395,9 @@ final class AnalyzerRunner: ObservableObject {
     }
 
     private func assign(_ task: FileTask, to worker: Worker) {
+        if let note = task.logNote {
+            appendLog(note + "\n")
+        }
         var request: [String: Any] = ["path": task.path, "force": task.force, "quick": task.quick]
         if let bpm = task.bpmOverride { request["bpm"] = bpm }
         request["density"] = AnalysisSettings.onsetDensity.rawValue

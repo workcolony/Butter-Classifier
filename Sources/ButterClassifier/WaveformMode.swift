@@ -4,10 +4,14 @@ import Foundation
 enum WaveformMode: String, CaseIterable, Identifiable {
     case original
     case supersample
+    case stereoOverlay
     case glass
     case timbre
     case chromagram
-    case ribbon
+    case ribbonPitch
+    case ribbonTimbre
+    case bands
+    case feat
     case spectrogram
 
     var id: String { rawValue }
@@ -16,10 +20,14 @@ enum WaveformMode: String, CaseIterable, Identifiable {
         switch self {
         case .original: return "Original"
         case .supersample: return "Supersample"
+        case .stereoOverlay: return "Stereo"
         case .glass: return "Glass"
         case .timbre: return "Timbre"
         case .chromagram: return "Chroma"
-        case .ribbon: return "Ribbon"
+        case .ribbonPitch: return "Ribbon Pitch"
+        case .ribbonTimbre: return "Ribbon Timbre"
+        case .bands: return "Bands"
+        case .feat: return "Feat"
         case .spectrogram: return "Spectrogram"
         }
     }
@@ -29,19 +37,42 @@ enum WaveformMode: String, CaseIterable, Identifiable {
         switch self {
         case .original: return "Orig"
         case .supersample: return "Super"
+        case .stereoOverlay: return "L·R"
         case .glass: return "Glass"
         case .timbre: return "Timbre"
         case .chromagram: return "Chroma"
-        case .ribbon: return "Ribbon"
+        case .ribbonPitch: return "Rib·P"
+        case .ribbonTimbre: return "Rib·T"
+        case .bands: return "Bands"
+        case .feat: return "Feat"
         case .spectrogram: return "Spec"
         }
     }
 
+    /// Maps legacy stored `"ribbon"` (with separate Pitch/Timbre toggle) to Ribbon Pitch.
+    static func migrated(_ raw: String) -> WaveformMode {
+        if raw == "ribbon" { return .ribbonPitch }
+        return WaveformMode(rawValue: raw) ?? .original
+    }
+
     var needsAnalysis: Bool {
         switch self {
-        case .original, .supersample, .spectrogram: return false
-        case .glass, .timbre, .chromagram, .ribbon: return true
+        case .original, .supersample, .stereoOverlay, .spectrogram: return false
+        case .glass, .timbre, .chromagram, .ribbonPitch, .ribbonTimbre, .bands, .feat: return true
         }
+    }
+
+    /// Tint series for Ribbon Pitch / Ribbon Timbre modes.
+    var ribbonTint: GlassTintSource? {
+        switch self {
+        case .ribbonPitch: return .pitch
+        case .ribbonTimbre: return .timbre
+        default: return nil
+        }
+    }
+
+    var needsStereoWaveform: Bool {
+        self == .stereoOverlay
     }
 
     /// Mel spectrogram is computed on-demand from audio (Accelerate STFT), not from YAML.
@@ -56,7 +87,7 @@ enum WaveformMode: String, CaseIterable, Identifiable {
 
     var waveformBins: Int {
         switch self {
-        case .original: return WaveformLoader.displayBins
+        case .original, .stereoOverlay: return WaveformLoader.displayBins
         case .supersample: return WaveformLoader.canonicalBins
         default: return WaveformLoader.displayBins
         }
@@ -64,7 +95,7 @@ enum WaveformMode: String, CaseIterable, Identifiable {
 
     /// Original = subsampled view; supersample = full canonical resolution.
     var usesCanonicalWaveform: Bool {
-        self == .original || self == .supersample
+        self == .original || self == .supersample || self == .stereoOverlay
     }
 }
 
@@ -94,8 +125,13 @@ struct WaveformDrawStats: Equatable {
 struct WaveformRenderModel: Equatable {
     var duration: Double
     var waveform: WaveformData
+    var stereo: StereoWaveformData
     var rms: [Double]
     var spectralCentroids: [Double]
+    var spectralRolloff: [Double]
+    var spectralFlatness: [Double]
+    var spectralContrast: [Double]
+    var zeroCrossingRate: [Double]
     /// One frame per analysis hop; each frame has 12 pitch-class values.
     var chroma: [[Double]]
     /// Harmonic Pitch Glass HSL (hue 0–360).
@@ -108,8 +144,13 @@ struct WaveformRenderModel: Equatable {
     static let empty = WaveformRenderModel(
         duration: 0,
         waveform: .empty,
+        stereo: .empty,
         rms: [],
         spectralCentroids: [],
+        spectralRolloff: [],
+        spectralFlatness: [],
+        spectralContrast: [],
+        zeroCrossingRate: [],
         chroma: [],
         chromaSmooth: [],
         timbreSmooth: [],
@@ -119,18 +160,33 @@ struct WaveformRenderModel: Equatable {
 
     var hasSpectralData: Bool {
         !rms.isEmpty || !chroma.isEmpty || !chromaSmooth.isEmpty || !timbreSmooth.isEmpty
+            || !spectralCentroids.isEmpty || !spectralRolloff.isEmpty || !spectralFlatness.isEmpty
+    }
+
+    var hasFeatSeries: Bool {
+        !rms.isEmpty || !spectralRolloff.isEmpty || !spectralFlatness.isEmpty
+            || !spectralContrast.isEmpty || !zeroCrossingRate.isEmpty || !spectralCentroids.isEmpty
     }
 
     var hasSpectrogramData: Bool {
         !spectrogram.isEmpty
     }
 
+    var hasStereoData: Bool {
+        !stereo.isEmpty
+    }
+
     static func == (lhs: WaveformRenderModel, rhs: WaveformRenderModel) -> Bool {
         lhs.duration == rhs.duration
             && lhs.waveform == rhs.waveform
+            && lhs.stereo == rhs.stereo
             && lhs.drawStats == rhs.drawStats
             && lhs.rms.count == rhs.rms.count
             && lhs.spectralCentroids.count == rhs.spectralCentroids.count
+            && lhs.spectralRolloff.count == rhs.spectralRolloff.count
+            && lhs.spectralFlatness.count == rhs.spectralFlatness.count
+            && lhs.spectralContrast.count == rhs.spectralContrast.count
+            && lhs.zeroCrossingRate.count == rhs.zeroCrossingRate.count
             && lhs.chroma.count == rhs.chroma.count
             && lhs.chromaSmooth.count == rhs.chromaSmooth.count
             && lhs.timbreSmooth.count == rhs.timbreSmooth.count
@@ -143,13 +199,38 @@ struct WaveformRenderModel: Equatable {
     }
 
     static func loadWaveformOnly(url: URL, mode: WaveformMode) async -> WaveformRenderModel {
+        if mode == .stereoOverlay {
+            let stereo = await WaveformCache.shared.stereoWaveform(for: url)
+            let duration = stereo.duration > 0 ? stereo.duration : stereo.left.duration
+            return WaveformRenderModel(
+                duration: duration,
+                waveform: stereo.left,
+                stereo: stereo,
+                rms: [],
+                spectralCentroids: [],
+                spectralRolloff: [],
+                spectralFlatness: [],
+                spectralContrast: [],
+                zeroCrossingRate: [],
+                chroma: [],
+                chromaSmooth: [],
+                timbreSmooth: [],
+                spectrogram: .empty,
+                drawStats: WaveformDrawStats()
+            )
+        }
         let waveform = await WaveformCache.shared.waveform(for: url, mode: mode)
         let duration = waveform.duration > 0 ? waveform.duration : 0
         return WaveformRenderModel(
             duration: duration,
             waveform: waveform,
+            stereo: .empty,
             rms: [],
             spectralCentroids: [],
+            spectralRolloff: [],
+            spectralFlatness: [],
+            spectralContrast: [],
+            zeroCrossingRate: [],
             chroma: [],
             chromaSmooth: [],
             timbreSmooth: [],
@@ -158,9 +239,12 @@ struct WaveformRenderModel: Equatable {
         )
     }
 
-    static func loadSpectrogram(url: URL) async -> WaveformRenderModel {
+    static func loadSpectrogram(
+        url: URL,
+        settings: SpectrogramSettings = .load()
+    ) async -> WaveformRenderModel {
         async let waveformTask = WaveformCache.shared.waveform(for: url, mode: .spectrogram)
-        async let spectrogramTask = WaveformCache.shared.spectrogram(for: url)
+        async let spectrogramTask = WaveformCache.shared.spectrogram(for: url, settings: settings)
         let waveform = await waveformTask
         let spectrogram = await spectrogramTask ?? .empty
         let duration = waveform.duration > 0 ? waveform.duration : 0
@@ -168,8 +252,13 @@ struct WaveformRenderModel: Equatable {
         return WaveformRenderModel(
             duration: resolvedDuration,
             waveform: waveform,
+            stereo: .empty,
             rms: [],
             spectralCentroids: [],
+            spectralRolloff: [],
+            spectralFlatness: [],
+            spectralContrast: [],
+            zeroCrossingRate: [],
             chroma: [],
             chromaSmooth: [],
             timbreSmooth: [],
@@ -182,10 +271,14 @@ struct WaveformRenderModel: Equatable {
         url: URL,
         yamlURL: URL,
         mode: WaveformMode,
-        isAnalyzed: Bool
+        isAnalyzed: Bool,
+        spectrogramSettings: SpectrogramSettings = .load()
     ) async -> WaveformRenderModel {
         if mode == .spectrogram {
-            return await loadSpectrogram(url: url)
+            return await loadSpectrogram(url: url, settings: spectrogramSettings)
+        }
+        if mode == .stereoOverlay {
+            return await loadWaveformOnly(url: url, mode: mode)
         }
 
         let waveform = await WaveformCache.shared.waveform(for: url, mode: mode)
@@ -195,8 +288,13 @@ struct WaveformRenderModel: Equatable {
             return WaveformRenderModel(
                 duration: duration,
                 waveform: waveform,
+                stereo: .empty,
                 rms: [],
                 spectralCentroids: [],
+                spectralRolloff: [],
+                spectralFlatness: [],
+                spectralContrast: [],
+                zeroCrossingRate: [],
                 chroma: [],
                 chromaSmooth: [],
                 timbreSmooth: [],
@@ -214,8 +312,13 @@ struct WaveformRenderModel: Equatable {
         return WaveformRenderModel(
             duration: resolvedDuration,
             waveform: waveform,
+            stereo: .empty,
             rms: spectral.rms,
             spectralCentroids: spectral.spectralCentroids,
+            spectralRolloff: spectral.spectralRolloff,
+            spectralFlatness: spectral.spectralFlatness,
+            spectralContrast: spectral.spectralContrast,
+            zeroCrossingRate: spectral.zeroCrossingRate,
             chroma: spectral.chroma,
             chromaSmooth: spectral.chromaSmooth,
             timbreSmooth: spectral.timbreSmooth,

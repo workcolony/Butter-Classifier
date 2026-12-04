@@ -57,6 +57,10 @@ final class AudioPlayer: NSObject {
     private var meterRightPeakLinear: Float = 0
     private var meterRightRMSLinear: Float = 0
     private var timer: Timer?
+    /// Latest PCM from a tap after timePitch (what you hear). Audio-thread writes; MainActor reads.
+    private let outputTapLock = NSLock()
+    private var latestOutputBuffer: AVAudioPCMBuffer?
+    private var outputTapInstalled = false
     /// Where the current playback run began, or the last user-set cursor position.
     private var playbackAnchor: Double = 0
     /// Where playback was last paused or stopped.
@@ -171,6 +175,7 @@ final class AudioPlayer: NSObject {
     func stop() {
         invalidateScheduledSegment()
         playerNode.stop()
+        removeOutputTap()
         engine.stop()
         isPlaying = false
         currentTime = 0
@@ -599,11 +604,13 @@ final class AudioPlayer: NSObject {
         if engineFormat?.isEqual(format) == true, engine.attachedNodes.contains(playerNode) {
             applyTimePitch()
             engine.mainMixerNode.outputVolume = volume
+            ensureOutputTap(format: format)
             if !engine.isRunning { try engine.start() }
             return
         }
 
         engine.stop()
+        removeOutputTap()
         engine.reset()
         engine.attach(playerNode)
         engine.attach(timePitch)
@@ -612,7 +619,52 @@ final class AudioPlayer: NSObject {
         engineFormat = format
         applyTimePitch()
         engine.mainMixerNode.outputVolume = volume
+        ensureOutputTap(format: format)
         try engine.start()
+    }
+
+    /// Tap the mixer so meters / RTA see post–timePitch audio (rate + pitch), not raw file PCM.
+    private func ensureOutputTap(format: AVAudioFormat) {
+        guard !outputTapInstalled else { return }
+        let bufferSize: AVAudioFrameCount = 1024
+        engine.mainMixerNode.installTap(onBus: 0, bufferSize: bufferSize, format: format) { [weak self] buffer, _ in
+            guard let self, let copy = Self.copyPCMBuffer(buffer) else { return }
+            self.outputTapLock.lock()
+            self.latestOutputBuffer = copy
+            self.outputTapLock.unlock()
+        }
+        outputTapInstalled = true
+    }
+
+    private func removeOutputTap() {
+        guard outputTapInstalled else { return }
+        engine.mainMixerNode.removeTap(onBus: 0)
+        outputTapInstalled = false
+        outputTapLock.lock()
+        latestOutputBuffer = nil
+        outputTapLock.unlock()
+    }
+
+    private func takeLatestOutputBuffer() -> AVAudioPCMBuffer? {
+        outputTapLock.lock()
+        defer { outputTapLock.unlock() }
+        let buffer = latestOutputBuffer
+        latestOutputBuffer = nil
+        return buffer
+    }
+
+    private static func copyPCMBuffer(_ source: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let copy = AVAudioPCMBuffer(pcmFormat: source.format, frameCapacity: source.frameLength) else {
+            return nil
+        }
+        copy.frameLength = source.frameLength
+        guard let src = source.floatChannelData, let dst = copy.floatChannelData else { return nil }
+        let channels = Int(source.format.channelCount)
+        let frames = Int(source.frameLength)
+        for ch in 0..<channels {
+            memcpy(dst[ch], src[ch], frames * MemoryLayout<Float>.size)
+        }
+        return copy
     }
 
     private func applyTimePitch() {
@@ -681,9 +733,17 @@ final class AudioPlayer: NSObject {
         max(0, min(time, duration > 0 ? duration : 0))
     }
 
+    private var activeLiveOverlay: LiveSpectrumAnalyzer.Overlay {
+        LiveSpectrumAnalyzer.Overlay.migrated(
+            UserDefaults.standard.string(forKey: "liveWaveformOverlay") ?? ""
+        )
+    }
+
     private func startTimer() {
         stopTimer()
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in
+        // 30 Hz when a live OVER is active so VU/RTA feel snappy; otherwise 20 Hz is enough.
+        let hz = LiveSpectrumAnalyzer.shared.needs(for: activeLiveOverlay) ? 30.0 : 20.0
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / hz, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isPlaying else { return }
 
@@ -745,29 +805,15 @@ final class AudioPlayer: NSObject {
     }
 
     private func updateMeter(at time: Double) {
-        guard isPlaying, let meterFile else {
+        guard isPlaying else {
             decayMeter()
             return
         }
 
-        let sampleRate = meterFile.processingFormat.sampleRate
-        let windowFrames = AVAudioFrameCount(min(4096, max(256, Int(sampleRate * 0.05))))
-        let startFrame = AVAudioFramePosition(time * sampleRate)
-        guard startFrame < meterFile.length else {
-            decayMeter()
-            return
-        }
-
-        let frameCount = min(windowFrames, AVAudioFrameCount(meterFile.length - startFrame))
-        guard frameCount > 0,
-              let buffer = AVAudioPCMBuffer(pcmFormat: meterFile.processingFormat, frameCapacity: frameCount) else {
-            return
-        }
-
-        meterFile.framePosition = startFrame
-        do {
-            try meterFile.read(into: buffer, frameCount: frameCount)
-        } catch {
+        let overlay = activeLiveOverlay
+        // Prefer post–timePitch tap (reflects playback rate / pitch). Fall back to file peek.
+        let buffer: AVAudioPCMBuffer? = takeLatestOutputBuffer() ?? readMeterFileBuffer(at: time, overlay: overlay)
+        guard let buffer else {
             decayMeter()
             return
         }
@@ -779,6 +825,34 @@ final class AudioPlayer: NSObject {
             rightPeak: measured.rightPeak * volume,
             rightRMS: measured.rightRMS * volume
         )
+
+        if LiveSpectrumAnalyzer.shared.needs(for: overlay) {
+            LiveSpectrumAnalyzer.shared.ingest(buffer: buffer, overlay: overlay, volume: volume)
+        } else {
+            LiveSpectrumAnalyzer.shared.idle()
+        }
+    }
+
+    /// File-position peek used only when the output tap has not delivered a buffer yet.
+    private func readMeterFileBuffer(at time: Double, overlay: LiveSpectrumAnalyzer.Overlay) -> AVAudioPCMBuffer? {
+        guard let meterFile else { return nil }
+        let sampleRate = meterFile.processingFormat.sampleRate
+        let windowSeconds = LiveSpectrumAnalyzer.shared.needs(for: overlay) ? 0.02 : 0.05
+        let windowFrames = AVAudioFrameCount(min(4096, max(256, Int(sampleRate * windowSeconds))))
+        let startFrame = AVAudioFramePosition(time * sampleRate)
+        guard startFrame < meterFile.length else { return nil }
+        let frameCount = min(windowFrames, AVAudioFrameCount(meterFile.length - startFrame))
+        guard frameCount > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: meterFile.processingFormat, frameCapacity: frameCount) else {
+            return nil
+        }
+        meterFile.framePosition = startFrame
+        do {
+            try meterFile.read(into: buffer, frameCount: frameCount)
+            return buffer
+        } catch {
+            return nil
+        }
     }
 
     private func applyChannelBallistics(
@@ -809,6 +883,7 @@ final class AudioPlayer: NSObject {
         meterRightPeakLinear *= 0.75
         meterLeftRMSLinear *= 0.82
         meterRightRMSLinear *= 0.82
+        LiveSpectrumAnalyzer.shared.decay(overlay: activeLiveOverlay)
         if meterLeftPeakLinear < 0.000_05 && meterRightPeakLinear < 0.000_05 {
             resetMeter()
         } else {
@@ -825,6 +900,7 @@ final class AudioPlayer: NSObject {
         meterRightPeakLinear = 0
         meterRightRMSLinear = 0
         meterLevels = PlaybackMeterLevels()
+        LiveSpectrumAnalyzer.shared.idle()
     }
 
     private func measure(buffer: AVAudioPCMBuffer) -> (leftPeak: Float, leftRMS: Float, rightPeak: Float, rightRMS: Float) {

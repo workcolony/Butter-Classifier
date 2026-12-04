@@ -29,6 +29,10 @@ struct AnalysisResult {
     var onsetTimes: [Double] = []
     var rms: [Double] = []
     var spectralCentroids: [Double] = []
+    var spectralRolloff: [Double] = []
+    var spectralFlatness: [Double] = []
+    var spectralContrast: [Double] = []
+    var zeroCrossingRate: [Double] = []
     var chroma: [[Double]] = []
     var chromaSmooth: [(hue: Double, saturation: Double, lightness: Double)] = []
     var timbreSmooth: [(hue: Double, saturation: Double, lightness: Double)] = []
@@ -57,8 +61,9 @@ struct AnalysisResult {
         switch mode {
         case .full:
             return scalarKeys.union([
-                "onset_times", "rms", "spectral_centroids", "chroma",
-                "chroma_smooth", "timbre_smooth", "onset_infos",
+                "onset_times", "rms", "spectral_centroids", "spectral_rolloff",
+                "spectral_flatness", "spectral_contrast", "zero_crossing_rate",
+                "chroma", "chroma_smooth", "timbre_smooth", "onset_infos",
             ])
         case .index:
             return scalarKeys.union(["rms", "spectral_centroids"])
@@ -110,6 +115,10 @@ struct AnalysisResult {
             r.onsetTimes = numArray(root["onset_times"])
             r.rms = numArray(root["rms"])
             r.spectralCentroids = numArray(root["spectral_centroids"])
+            r.spectralRolloff = numArray(root["spectral_rolloff"])
+            r.spectralFlatness = numArray(root["spectral_flatness"])
+            r.spectralContrast = numArray(root["spectral_contrast"])
+            r.zeroCrossingRate = numArray(root["zero_crossing_rate"])
             if let chromaFrames = root["chroma"] as? [[Any]] {
                 r.chroma = chromaFrames.map { frame in
                     let values = numArray(frame as Any?)

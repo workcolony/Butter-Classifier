@@ -8,6 +8,10 @@ enum SpectralUpsampler {
             raw.chroma.count,
             raw.rms.count,
             raw.spectralCentroids.count,
+            raw.spectralRolloff.count,
+            raw.spectralFlatness.count,
+            raw.spectralContrast.count,
+            raw.zeroCrossingRate.count,
             raw.chromaSmooth.count,
             raw.timbreSmooth.count
         )
@@ -22,6 +26,10 @@ enum SpectralUpsampler {
             duration: duration ?? raw.duration,
             rms: upsample1D(raw.rms, sourceFrames: sourceFrames, to: target),
             spectralCentroids: upsample1D(raw.spectralCentroids, sourceFrames: sourceFrames, to: target),
+            spectralRolloff: upsample1D(raw.spectralRolloff, sourceFrames: sourceFrames, to: target),
+            spectralFlatness: upsample1D(raw.spectralFlatness, sourceFrames: sourceFrames, to: target),
+            spectralContrast: upsample1D(raw.spectralContrast, sourceFrames: sourceFrames, to: target),
+            zeroCrossingRate: upsample1D(raw.zeroCrossingRate, sourceFrames: sourceFrames, to: target),
             chroma: upsampleChroma(raw.chroma, sourceFrames: sourceFrames, to: target),
             chromaSmooth: upsampleSmooth(raw.chromaSmooth, sourceFrames: sourceFrames, to: target),
             timbreSmooth: upsampleSmooth(raw.timbreSmooth, sourceFrames: sourceFrames, to: target)
@@ -33,6 +41,10 @@ enum SpectralUpsampler {
             duration: raw.duration,
             rms: Array(raw.rms.prefix(count)),
             spectralCentroids: Array(raw.spectralCentroids.prefix(count)),
+            spectralRolloff: Array(raw.spectralRolloff.prefix(count)),
+            spectralFlatness: Array(raw.spectralFlatness.prefix(count)),
+            spectralContrast: Array(raw.spectralContrast.prefix(count)),
+            zeroCrossingRate: Array(raw.zeroCrossingRate.prefix(count)),
             chroma: Array(raw.chroma.prefix(count)),
             chromaSmooth: Array(raw.chromaSmooth.prefix(count)),
             timbreSmooth: Array(raw.timbreSmooth.prefix(count))
@@ -82,9 +94,11 @@ enum SpectralUpsampler {
     }
 
     private static func sample(_ values: [Double], sourceFrames: Int, index: Int, target: Int) -> Double {
-        let pos = Double(index) / Double(max(1, target - 1)) * Double(sourceFrames - 1)
+        let pos = Double(index) / Double(max(1, target - 1)) * Double(max(1, sourceFrames - 1))
         let idx = min(Int(pos), values.count - 2)
         let frac = pos - Double(idx)
-        return values[idx] * (1 - frac) + values[idx + 1] * frac
+        let a = values[idx]
+        let b = values[min(idx + 1, values.count - 1)]
+        return a * (1 - frac) + b * frac
     }
 }

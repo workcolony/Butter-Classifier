@@ -31,6 +31,10 @@ struct WaveformView: View {
     /// Pitch vs Timbre tint for Ribbon (Glass/Timbre modes pick their own series).
     var ribbonTint: GlassTintSource = .pitch
 
+    @AppStorage("snapToZeroCrossings") private var snapToZeroCrossings = true
+    @AppStorage("liveWaveformOverlay") private var liveOverlayRaw = LiveSpectrumAnalyzer.Overlay.none.rawValue
+    @State private var zeroCrossings: ZeroCrossingIndex?
+
     @State private var dragStart: Double?
     /// In-progress marquee — committed to `selection` only when the drag ends.
     @State private var dragSelection: ClosedRange<Double>?
@@ -50,7 +54,10 @@ struct WaveformView: View {
     /// When `currentTime` last changed; the onset flash extrapolates from it between the
     /// player's 20 Hz updates so the flash lands on the frame the onset is heard.
     @State private var timeSampledAt = Date()
-    private let onsetFlashDuration = 0.18
+    /// Marker flash at the onset line (classify / play).
+    private let onsetFlashDuration = 0.12
+    /// Live FLASH overlay — short soft wash on onset.
+    private let overlayFlashDuration = 0.07
 
     /// White on dark backgrounds, near-black on light ones: the flash must out-contrast the
     /// wave, the onset markers and the playhead it sits on.
@@ -74,7 +81,12 @@ struct WaveformView: View {
     private var effectiveMode: WaveformMode {
         if mode.needsAnalysis && !model.hasSpectralData { return .original }
         if mode.needsSpectrogram && !model.hasSpectrogramData { return .original }
+        if mode.needsStereoWaveform && !model.hasStereoData { return .original }
         return mode
+    }
+
+    private var liveOverlay: LiveSpectrumAnalyzer.Overlay {
+        LiveSpectrumAnalyzer.Overlay.migrated(liveOverlayRaw)
     }
 
     private var displayOnsets: [Double] { editableOnsets }
@@ -184,7 +196,38 @@ struct WaveformView: View {
                     revealVisibleContent(viewport: viewport, duration: duration)
                 }
             }
+            .task(id: samplePath) {
+                zeroCrossings = nil
+                let path = samplePath
+                let index = await ZeroCrossingCache.shared.index(for: URL(fileURLWithPath: path))
+                guard !Task.isCancelled, samplePath == path else { return }
+                zeroCrossings = index
+            }
         }
+    }
+
+    /// Snap on commit unless Settings disables it or Option is held.
+    private func commitTime(
+        _ time: Double,
+        prefer: ZeroCrossingIndex.Prefer = .nearest
+    ) -> Double {
+        guard snapToZeroCrossings,
+              !NSEvent.modifierFlags.contains(.option),
+              let index = zeroCrossings else {
+            return time
+        }
+        return index.snap(time, prefer: prefer)
+    }
+
+    private func commitRange(_ range: ClosedRange<Double>) -> ClosedRange<Double> {
+        let start = commitTime(range.lowerBound, prefer: .rising)
+        let end = commitTime(range.upperBound, prefer: .matching(time: start))
+        let lo = min(start, end)
+        let hi = max(start, end)
+        if hi - lo < 0.005 {
+            return lo...(lo + 0.005)
+        }
+        return lo...hi
     }
 
     private var isOnsetEditLocked: Bool {
@@ -277,17 +320,18 @@ struct WaveformView: View {
     }
 
     /// The onset just played at time `t` and how bright its flash is (1 → 0 over
-    /// `onsetFlashDuration`), so onsets that don't line up with the audio are visible.
+    /// `duration`), so onsets that don't line up with the audio are visible.
     /// Derived from the playhead time alone, so it can't stall or stack up.
-    private func onsetFlash(at t: Double) -> (onset: Double, strength: Double)? {
+    private func onsetFlash(at t: Double, duration: Double? = nil) -> (onset: Double, strength: Double)? {
+        let flashDuration = duration ?? onsetFlashDuration
         let onsets = previewOnsets ?? displayOnsets
         let played = playbackVelocity >= 0
             ? onsets.filter { $0 <= t }.max()
             : onsets.filter { $0 >= t }.min()
         guard let onset = played else { return nil }
         let age = abs(t - onset) / max(0.25, abs(playbackVelocity))
-        guard age < onsetFlashDuration else { return nil }
-        return (onset, 1 - age / onsetFlashDuration)
+        guard age < flashDuration else { return nil }
+        return (onset, 1 - age / flashDuration)
     }
 
     private func revealVisibleContent(viewport: WaveformViewport, duration: Double) {
@@ -419,6 +463,17 @@ struct WaveformView: View {
             )
             .equatable()
 
+            if liveOverlay != .none, liveOverlay != .flash, isActiveSample {
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isPlaying)) { _ in
+                    LiveWaveformOverlayCanvas(
+                        overlay: liveOverlay,
+                        snapshot: LiveSpectrumAnalyzer.shared.snapshot,
+                        sizeHint: CGSize(width: viewport.viewportW, height: height)
+                    )
+                }
+                .allowsHitTesting(false)
+            }
+
             if let sel = displayedSelection {
                 let x0 = viewport.viewportX(for: sel.lowerBound)
                 let x1 = viewport.viewportX(for: sel.upperBound)
@@ -502,6 +557,20 @@ struct WaveformView: View {
                 }
                 .allowsHitTesting(false)
             }
+
+            // Live FLASH: soft additive wash when an onset is under the playhead (no invert).
+            if liveOverlay == .flash, isActiveSample, isPlaying, duration > 0.0001 {
+                TimelineView(.animation) { timeline in
+                    let elapsed = min(0.1, max(0, timeline.date.timeIntervalSince(timeSampledAt)))
+                    let t = displayedTime + playbackVelocity * elapsed
+                    if let flash = onsetFlash(at: t, duration: overlayFlashDuration) {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.04 + 0.14 * flash.strength))
+                            .blendMode(.plusLighter)
+                    }
+                }
+                .allowsHitTesting(false)
+            }
         }
         .contentShape(Rectangle())
         .gesture(
@@ -574,11 +643,15 @@ struct WaveformView: View {
                     let t = viewport.time(atViewportX: value.location.x)
                     if classifyMode {
                         let isTap = abs(value.translation.width) <= 4 && abs(value.translation.height) <= 4
-                        if draggingOnsetIndex != nil {
+                        if let idx = draggingOnsetIndex, editableOnsets.indices.contains(idx) {
+                            editableOnsets[idx] = commitTime(editableOnsets[idx])
                             editableOnsets.sort()
                             selectedOnsetIndex = draggingOnsetIndex
                             releaseOnsetEditLock()
                         } else if loopDragStart != nil {
+                            if let loop = loopRange {
+                                loopRange = commitRange(loop)
+                            }
                             releaseOnsetEditLock()
                         } else if isTap {
                             let optionHeld = NSEvent.modifierFlags.contains(.option)
@@ -600,12 +673,15 @@ struct WaveformView: View {
                                 onSeek(editableOnsets[idx])
                             } else {
                                 selectedOnsetIndex = nil
-                                onSeek(t)
+                                onSeek(commitTime(t))
                             }
                         }
                         draggingOnsetIndex = nil
                         loopDragStart = nil
                     } else if selectionAdjustEdge != nil {
+                        if let sel = selection {
+                            setSelection(commitRange(sel))
+                        }
                         selectionAdjustEdge = nil
                         dragStart = nil
                         dragSelection = nil
@@ -616,9 +692,13 @@ struct WaveformView: View {
                         dragSelection = nil
                         dragStart = nil
                         isDraggingSelection = false
-                        onSeek(t)
+                        onSeek(commitTime(t))
                     } else {
-                        setSelection(dragSelection)
+                        if let sel = dragSelection {
+                            setSelection(commitRange(sel))
+                        } else {
+                            setSelection(nil)
+                        }
                         dragSelection = nil
                         dragStart = nil
                         isDraggingSelection = false
@@ -712,9 +792,10 @@ struct WaveformView: View {
     }
 
     private func addOnset(at time: Double) {
+        let snapped = commitTime(time)
         let epsilon = 0.01
-        guard !editableOnsets.contains(where: { abs($0 - time) < epsilon }) else { return }
-        editableOnsets.append(time)
+        guard !editableOnsets.contains(where: { abs($0 - snapped) < epsilon }) else { return }
+        editableOnsets.append(snapped)
         editableOnsets.sort()
     }
 
@@ -766,6 +847,21 @@ struct WaveformView: View {
                         loopRange = loop
                     }
                     .onEnded { _ in
+                        if let loop = loopRange {
+                            let snapped: ClosedRange<Double>
+                            switch edge {
+                            case .start:
+                                let start = commitTime(loop.lowerBound, prefer: .rising)
+                                snapped = start...max(start + 0.01, loop.upperBound)
+                            case .end:
+                                let end = commitTime(
+                                    loop.upperBound,
+                                    prefer: .matching(time: loop.lowerBound)
+                                )
+                                snapped = loop.lowerBound...max(loop.lowerBound + 0.01, end)
+                            }
+                            loopRange = snapped
+                        }
                         draggingLoopEdge = nil
                         releaseOnsetEditLock()
                     }

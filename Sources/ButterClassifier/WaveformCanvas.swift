@@ -105,6 +105,16 @@ struct WaveformCanvasLayer: View, Equatable {
                     filled: true,
                     detailed: mode == .supersample
                 )
+            case .stereoOverlay:
+                Self.drawStereoOverlay(
+                    ctx: ctx,
+                    size: size,
+                    theme: theme,
+                    model: model,
+                    visibleStart: visibleStart,
+                    visibleEnd: visibleEnd,
+                    duration: duration
+                )
             case .glass, .timbre:
                 Self.drawGlassWaveform(
                     ctx: ctx,
@@ -126,13 +136,33 @@ struct WaveformCanvasLayer: View, Equatable {
                     visibleEnd: visibleEnd,
                     duration: duration
                 )
-            case .ribbon:
+            case .ribbonPitch, .ribbonTimbre:
                 Self.drawRibbon(
                     ctx: ctx,
                     size: size,
                     theme: theme,
                     model: model,
-                    tint: ribbonTint,
+                    tint: mode == .ribbonTimbre ? .timbre : .pitch,
+                    visibleStart: visibleStart,
+                    visibleEnd: visibleEnd,
+                    duration: duration
+                )
+            case .bands:
+                Self.drawBands(
+                    ctx: ctx,
+                    size: size,
+                    theme: theme,
+                    model: model,
+                    visibleStart: visibleStart,
+                    visibleEnd: visibleEnd,
+                    duration: duration
+                )
+            case .feat:
+                Self.drawFeat(
+                    ctx: ctx,
+                    size: size,
+                    theme: theme,
+                    model: model,
                     visibleStart: visibleStart,
                     visibleEnd: visibleEnd,
                     duration: duration
@@ -203,6 +233,97 @@ struct WaveformCanvasLayer: View, Equatable {
         let i1 = min(count - 1, i0 + 1)
         let frac = pos - Double(i0)
         return .lerp(frame0: startFrame + i0, frame1: startFrame + i1, frac: frac)
+    }
+
+    private static func drawStereoOverlay(
+        ctx: GraphicsContext,
+        size: CGSize,
+        theme: ResolvedWaveformTheme,
+        model: WaveformRenderModel,
+        visibleStart: Double,
+        visibleEnd: Double,
+        duration: Double
+    ) {
+        let stereo = model.stereo
+        guard !stereo.isEmpty, duration > 0 else {
+            drawClassicWaveform(
+                ctx: ctx,
+                size: size,
+                theme: theme,
+                model: model,
+                visibleStart: visibleStart,
+                visibleEnd: visibleEnd,
+                duration: duration,
+                filled: true,
+                detailed: false
+            )
+            return
+        }
+        // R then L so overlap blends via source-over.
+        drawChannelEnvelope(
+            ctx: ctx,
+            size: size,
+            data: stereo.right,
+            visibleStart: visibleStart,
+            visibleEnd: visibleEnd,
+            duration: duration,
+            fill: theme.stereoRight.opacity(theme.stereoFillOpacity),
+            stroke: theme.stereoRight.opacity(0.85)
+        )
+        drawChannelEnvelope(
+            ctx: ctx,
+            size: size,
+            data: stereo.left,
+            visibleStart: visibleStart,
+            visibleEnd: visibleEnd,
+            duration: duration,
+            fill: theme.stereoLeft.opacity(theme.stereoFillOpacity),
+            stroke: theme.stereoLeft.opacity(0.85)
+        )
+        if theme.showCenterLine {
+            var mid = Path()
+            mid.move(to: CGPoint(x: 0, y: size.height / 2))
+            mid.addLine(to: CGPoint(x: size.width, y: size.height / 2))
+            ctx.stroke(mid, with: .color(.primary.opacity(theme.centerLineOpacity)), lineWidth: 0.5)
+        }
+    }
+
+    private static func drawChannelEnvelope(
+        ctx: GraphicsContext,
+        size: CGSize,
+        data: WaveformData,
+        visibleStart: Double,
+        visibleEnd: Double,
+        duration: Double,
+        fill: Color,
+        stroke: Color
+    ) {
+        let bins = data.mins.count
+        guard bins > 0, duration > 0 else { return }
+        let startBin = max(0, min(bins - 1, Int(floor(visibleStart / duration * Double(bins)))))
+        let endBin = max(startBin, min(bins - 1, Int(ceil(visibleEnd / duration * Double(bins)))))
+        let count = endBin - startBin + 1
+        guard count > 0 else { return }
+
+        let midY = size.height / 2
+        let halfH = size.height / 2 * 0.92
+        let step = size.width / CGFloat(count)
+
+        var envelope = Path()
+        envelope.move(to: CGPoint(x: 0, y: midY))
+        for (offset, i) in (startBin...endBin).enumerated() {
+            let x = CGFloat(offset) * step
+            let top = midY - CGFloat(data.maxs[i]) * halfH
+            envelope.addLine(to: CGPoint(x: x, y: top))
+        }
+        for (offset, i) in (startBin...endBin).reversed().enumerated() {
+            let x = CGFloat(count - 1 - offset) * step
+            let bottom = midY - CGFloat(data.mins[i]) * halfH
+            envelope.addLine(to: CGPoint(x: x, y: bottom))
+        }
+        envelope.closeSubpath()
+        ctx.fill(envelope, with: .color(fill))
+        ctx.stroke(envelope, with: .color(stroke), lineWidth: 1)
     }
 
     private static func drawClassicWaveform(
@@ -701,6 +822,182 @@ struct WaveformCanvasLayer: View, Equatable {
                 style: StrokeStyle(lineWidth: w0, lineCap: .round, lineJoin: .round)
             )
         }
+    }
+
+    /// Lup/SSP BANDS: peak envelope split into low/mid/high strata by centroid.
+    private static func drawBands(
+        ctx: GraphicsContext,
+        size: CGSize,
+        theme: ResolvedWaveformTheme,
+        model: WaveformRenderModel,
+        visibleStart: Double,
+        visibleEnd: Double,
+        duration: Double
+    ) {
+        let bins = model.waveform.mins.count
+        guard bins > 0, duration > 0, size.width >= 2 else { return }
+        let cents = model.spectralCentroids
+        let contrast = model.spectralContrast
+        let cMin = model.drawStats.centroidMin
+        let cSpan = max(model.drawStats.centroidMax - cMin, 1e-9)
+
+        let cols = Int(size.width)
+        for x in 0..<cols {
+            let t = visibleStart + (Double(x) + 0.5) / Double(cols) * (visibleEnd - visibleStart)
+            let u = t / duration
+            let bi = min(bins - 1, max(0, Int(u * Double(bins))))
+            let env = Double(max(abs(model.waveform.maxs[bi]), abs(model.waveform.mins[bi])))
+            let yEnv = Int(env * Double(size.height - 1))
+            guard yEnv > 0 else { continue }
+
+            let centNorm: Float = {
+                guard !cents.isEmpty else { return 0.35 }
+                let ci = min(cents.count - 1, max(0, Int(u * Double(cents.count))))
+                return Float((cents[ci] - cMin) / cSpan)
+            }()
+            let contrastNorm: Float = {
+                guard !contrast.isEmpty else { return 0.4 }
+                let ci = min(contrast.count - 1, max(0, Int(u * Double(contrast.count))))
+                let v = contrast[ci]
+                let mx = contrast.max() ?? 1
+                let mn = contrast.min() ?? 0
+                return Float((v - mn) / max(mx - mn, 1e-9))
+            }()
+
+            let highF = min(max(0.16 + 0.5 * centNorm, 0.12), 0.7)
+            let lowF = min(max(0.45 * (1 - centNorm), 0.12), 0.6)
+            let midF = max(0.08, 1 - highF - lowF)
+            let yLow = Int(Float(yEnv) * lowF)
+            let yMid = Int(Float(yEnv) * midF)
+            let yHigh = Int(Float(yEnv) * highF)
+            let lowTop = size.height - CGFloat(yLow)
+            let midTop = lowTop - CGFloat(yMid)
+            let highTop = midTop - CGFloat(yHigh)
+
+            let base = theme.waveFill
+            let lowAmt = 0.35 + 0.25 * Double(contrastNorm)
+            let midAmt = 0.55 + 0.25 * Double(centNorm)
+            let highAmt = 0.7 + 0.25 * Double(centNorm)
+            if yLow > 0 {
+                ctx.fill(
+                    Path(CGRect(x: CGFloat(x), y: lowTop, width: 1, height: CGFloat(yLow))),
+                    with: .color(base.opacity(lowAmt))
+                )
+            }
+            if yMid > 0 {
+                ctx.fill(
+                    Path(CGRect(x: CGFloat(x), y: midTop, width: 1, height: CGFloat(yMid))),
+                    with: .color(base.opacity(midAmt))
+                )
+            }
+            if yHigh > 0 {
+                ctx.fill(
+                    Path(CGRect(x: CGFloat(x), y: highTop, width: 1, height: CGFloat(yHigh))),
+                    with: .color(theme.onset.opacity(highAmt))
+                )
+            }
+        }
+    }
+
+    /// SSP FEAT: six analysis series as washes + outlines.
+    private static func drawFeat(
+        ctx: GraphicsContext,
+        size: CGSize,
+        theme: ResolvedWaveformTheme,
+        model: WaveformRenderModel,
+        visibleStart: Double,
+        visibleEnd: Double,
+        duration: Double
+    ) {
+        struct Series {
+            var values: [Double]
+            var color: Color
+            var wash: Double
+        }
+        let series: [Series] = [
+            Series(values: model.rms, color: Color(red: 0.35, green: 0.85, blue: 0.45), wash: 0.38),
+            Series(values: model.spectralRolloff, color: Color(red: 0.95, green: 0.55, blue: 0.2), wash: 0.22),
+            Series(values: model.spectralFlatness, color: Color(red: 0.45, green: 0.65, blue: 0.95), wash: 0.22),
+            Series(values: model.spectralContrast, color: Color(red: 0.85, green: 0.35, blue: 0.75), wash: 0.20),
+            Series(values: model.zeroCrossingRate, color: Color(red: 0.95, green: 0.85, blue: 0.3), wash: 0.20),
+            Series(values: model.spectralCentroids, color: Color(red: 0.95, green: 0.35, blue: 0.35), wash: 0.28),
+        ]
+        let any = series.contains { !$0.values.isEmpty }
+        guard any, duration > 0 else { return }
+
+        for s in series where !s.values.isEmpty {
+            drawSeriesWash(
+                ctx: ctx, size: size, values: s.values,
+                visibleStart: visibleStart, visibleEnd: visibleEnd, duration: duration,
+                color: s.color, opacity: s.wash
+            )
+        }
+        for s in series where !s.values.isEmpty {
+            drawSeriesOutline(
+                ctx: ctx, size: size, values: s.values,
+                visibleStart: visibleStart, visibleEnd: visibleEnd, duration: duration,
+                color: s.color
+            )
+        }
+    }
+
+    private static func normalizedSeries(_ values: [Double]) -> [Float] {
+        guard let mn = values.min(), let mx = values.max(), mx > mn else {
+            return values.map { _ in 0.5 }
+        }
+        return values.map { Float(($0 - mn) / (mx - mn)) }
+    }
+
+    private static func drawSeriesWash(
+        ctx: GraphicsContext,
+        size: CGSize,
+        values: [Double],
+        visibleStart: Double,
+        visibleEnd: Double,
+        duration: Double,
+        color: Color,
+        opacity: Double
+    ) {
+        let norm = normalizedSeries(values)
+        let n = norm.count
+        guard n > 0 else { return }
+        let cols = Int(size.width)
+        for x in 0..<cols {
+            let t = visibleStart + (Double(x) + 0.5) / Double(cols) * (visibleEnd - visibleStart)
+            let u = t / duration
+            let i = min(n - 1, max(0, Int(u * Double(n))))
+            let h = CGFloat(norm[i]) * size.height * 0.92
+            guard h > 1 else { continue }
+            ctx.fill(
+                Path(CGRect(x: CGFloat(x), y: size.height - h, width: 1, height: h)),
+                with: .color(color.opacity(opacity))
+            )
+        }
+    }
+
+    private static func drawSeriesOutline(
+        ctx: GraphicsContext,
+        size: CGSize,
+        values: [Double],
+        visibleStart: Double,
+        visibleEnd: Double,
+        duration: Double,
+        color: Color
+    ) {
+        let norm = normalizedSeries(values)
+        let n = norm.count
+        guard n > 1 else { return }
+        let cols = max(2, Int(size.width))
+        var path = Path()
+        for x in 0..<cols {
+            let t = visibleStart + Double(x) / Double(cols - 1) * (visibleEnd - visibleStart)
+            let u = t / duration
+            let i = min(n - 1, max(0, Int(u * Double(n))))
+            let y = size.height - CGFloat(norm[i]) * size.height * 0.92
+            let pt = CGPoint(x: CGFloat(x), y: y)
+            if x == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
+        }
+        ctx.stroke(path, with: .color(color.opacity(0.9)), lineWidth: 1.25)
     }
 
     private static func drawSpectrogram(

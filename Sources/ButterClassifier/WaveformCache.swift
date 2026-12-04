@@ -4,6 +4,10 @@ struct CachedSpectralData {
     var duration: Double?
     var rms: [Double]
     var spectralCentroids: [Double]
+    var spectralRolloff: [Double]
+    var spectralFlatness: [Double]
+    var spectralContrast: [Double]
+    var zeroCrossingRate: [Double]
     var chroma: [[Double]]
     var chromaSmooth: [(hue: Double, saturation: Double, lightness: Double)]
     var timbreSmooth: [(hue: Double, saturation: Double, lightness: Double)]
@@ -16,10 +20,11 @@ actor WaveformCache {
     static let shared = WaveformCache()
 
     private var waveformMemory: [String: WaveformData] = [:]
+    private var stereoMemory: [String: StereoWaveformData] = [:]
     private var spectralMemory: [String: (yamlModifiedAt: Date, data: CachedSpectralData)] = [:]
-    private var spectrogramMemory: [String: (audioModifiedAt: Date, data: SpectrogramData)] = [:]
+    private var spectrogramMemory: [String: (audioModifiedAt: Date, fingerprint: UInt64, data: SpectrogramData)] = [:]
     /// Bump when spectrogram compute/format changes so in-memory entries invalidate.
-    private static let spectrogramAlgoVersion = 4
+    private static let spectrogramAlgoVersion = 5
 
     func waveform(for url: URL, mode: WaveformMode) async -> WaveformData {
         switch mode {
@@ -29,31 +34,61 @@ actor WaveformCache {
             return WaveformLoader.subsample(canonical, to: WaveformLoader.displayBins)
         case .supersample:
             return await loadSupersampleWaveform(url: url)
+        case .stereoOverlay:
+            // Mono envelope for duration/fallback; stereo channels live in `stereoWaveform`.
+            let stereo = await stereoWaveform(for: url)
+            return stereo.left
         default:
             return await loadCanonicalWaveform(url: url)
         }
     }
 
-    func spectrogram(for audioURL: URL) async -> SpectrogramData? {
-        let key = "\(audioURL.path)|stf\(Self.spectrogramAlgoVersion)"
+    func stereoWaveform(for url: URL) async -> StereoWaveformData {
+        let bins = WaveformLoader.displayBins
+        let key = "\(cacheKey(url: url, bins: bins))|stereo"
+        if let cached = stereoMemory[key] { return cached }
+
+        if let disk = readStereoWaveformDiskCache(for: url) {
+            stereoMemory[key] = disk
+            return disk
+        }
+
+        let audioPath = url.path
+        let decoded = await Task.detached(priority: .userInitiated) {
+            try? WaveformLoader.loadStereo(url: URL(fileURLWithPath: audioPath), bins: bins)
+        }.value ?? .empty
+
+        stereoMemory[key] = decoded
+        if !decoded.isEmpty {
+            writeStereoWaveformDiskCache(for: url, data: decoded)
+        }
+        return decoded
+    }
+
+    func spectrogram(for audioURL: URL, settings: SpectrogramSettings = .load()) async -> SpectrogramData? {
+        let fingerprint = settings.fingerprint
+        let key = "\(audioURL.path)|stf\(Self.spectrogramAlgoVersion)|\(fingerprint)"
         let audioModifiedAt = fileModificationDate(audioURL) ?? .distantPast
-        if let cached = spectrogramMemory[key], cached.audioModifiedAt == audioModifiedAt {
+        if let cached = spectrogramMemory[key],
+           cached.audioModifiedAt == audioModifiedAt,
+           cached.fingerprint == fingerprint {
             return cached.data
         }
 
-        if let disk = readSpectrogramDiskCache(audioURL: audioURL) {
-            spectrogramMemory[key] = (audioModifiedAt: audioModifiedAt, data: disk)
+        if let disk = readSpectrogramDiskCache(audioURL: audioURL, fingerprint: fingerprint) {
+            spectrogramMemory[key] = (audioModifiedAt: audioModifiedAt, fingerprint: fingerprint, data: disk)
             return disk
         }
 
         let path = audioURL.path
+        let settingsCopy = settings
         let computed = await Task.detached(priority: .utility) {
-            try? STFTSpectrogram.compute(url: URL(fileURLWithPath: path))
+            try? STFTSpectrogram.compute(url: URL(fileURLWithPath: path), settings: settingsCopy)
         }.value
         guard let computed, !computed.isEmpty else { return nil }
 
-        spectrogramMemory[key] = (audioModifiedAt: audioModifiedAt, data: computed)
-        writeSpectrogramDiskCache(audioURL: audioURL, data: computed)
+        spectrogramMemory[key] = (audioModifiedAt: audioModifiedAt, fingerprint: fingerprint, data: computed)
+        writeSpectrogramDiskCache(audioURL: audioURL, fingerprint: fingerprint, data: computed)
         return computed
     }
 
@@ -87,6 +122,10 @@ actor WaveformCache {
             duration: result.duration,
             rms: result.rms,
             spectralCentroids: result.spectralCentroids,
+            spectralRolloff: result.spectralRolloff,
+            spectralFlatness: result.spectralFlatness,
+            spectralContrast: result.spectralContrast,
+            zeroCrossingRate: result.zeroCrossingRate,
             chroma: result.chroma,
             chromaSmooth: result.chromaSmooth,
             timbreSmooth: result.timbreSmooth
@@ -246,8 +285,8 @@ actor WaveformCache {
     private func readSpectralDiskCache(audioURL: URL, yamlURL: URL) -> CachedSpectralData? {
         let cacheURL = spectralCacheURL(for: audioURL)
         guard let data = try? Data(contentsOf: cacheURL), data.count >= 36 else { return nil }
-        // SFC2 adds timbre_smooth; older SFC1 caches are ignored and rebuilt from YAML.
-        guard String(data: data.prefix(4), encoding: .ascii) == "SFC2" else { return nil }
+        // SFC3 adds FEAT series; SFC2/SFC1 are ignored and rebuilt from YAML.
+        guard String(data: data.prefix(4), encoding: .ascii) == "SFC3" else { return nil }
 
         let yamlMtime = data.withUnsafeBytes { $0.load(fromByteOffset: 4, as: TimeInterval.self) }
         let currentYamlMtime = fileModificationDate(yamlURL)?.timeIntervalSince1970 ?? -1
@@ -262,13 +301,13 @@ actor WaveformCache {
 
         let header = 28
         let rmsBytes = frameCount * MemoryLayout<Float>.size
-        let centroidBytes = frameCount * MemoryLayout<Float>.size
+        let seriesBytes = frameCount * MemoryLayout<Float>.size
         let chromaBytes = frameCount * pitchClasses * MemoryLayout<Float>.size
         let smoothBytes = frameCount * 3 * MemoryLayout<Float>.size
         let timbreBytes = frameCount * 3 * MemoryLayout<Float>.size
-        guard data.count >= header + rmsBytes + centroidBytes + chromaBytes + smoothBytes + timbreBytes else {
-            return nil
-        }
+        // rms + centroids + rolloff + flatness + contrast + zcr + chroma + smooth + timbre
+        let payload = rmsBytes + seriesBytes * 5 + chromaBytes + smoothBytes + timbreBytes
+        guard data.count >= header + payload else { return nil }
 
         func readFloats(offset: Int, count: Int) -> [Double] {
             var values = [Float](repeating: 0, count: count)
@@ -291,9 +330,17 @@ actor WaveformCache {
 
         var offset = header
         let rms = readFloats(offset: offset, count: frameCount)
-        offset += rmsBytes
+        offset += seriesBytes
         let centroids = readFloats(offset: offset, count: frameCount)
-        offset += centroidBytes
+        offset += seriesBytes
+        let rolloff = readFloats(offset: offset, count: frameCount)
+        offset += seriesBytes
+        let flatness = readFloats(offset: offset, count: frameCount)
+        offset += seriesBytes
+        let contrast = readFloats(offset: offset, count: frameCount)
+        offset += seriesBytes
+        let zcr = readFloats(offset: offset, count: frameCount)
+        offset += seriesBytes
         let chromaFlat = readFloats(offset: offset, count: frameCount * pitchClasses)
         offset += chromaBytes
         let smoothFlat = readFloats(offset: offset, count: frameCount * 3)
@@ -309,6 +356,10 @@ actor WaveformCache {
             duration: duration,
             rms: rms,
             spectralCentroids: centroids,
+            spectralRolloff: rolloff,
+            spectralFlatness: flatness,
+            spectralContrast: contrast,
+            zeroCrossingRate: zcr,
             chroma: chroma,
             chromaSmooth: hslFrames(from: smoothFlat),
             timbreSmooth: hslFrames(from: timbreFlat)
@@ -316,14 +367,22 @@ actor WaveformCache {
     }
 
     private func writeSpectralDiskCache(audioURL: URL, yamlURL: URL, data: CachedSpectralData) {
-        let frameCount = max(data.chroma.count, data.chromaSmooth.count, data.timbreSmooth.count, data.rms.count)
+        let frameCount = max(
+            data.chroma.count, data.chromaSmooth.count, data.timbreSmooth.count, data.rms.count,
+            data.spectralRolloff.count, data.spectralFlatness.count, data.spectralContrast.count,
+            data.zeroCrossingRate.count
+        )
         guard frameCount > 0,
               data.rms.count == frameCount,
               data.spectralCentroids.count == frameCount else { return }
 
+        func padded(_ values: [Double]) -> [Float] {
+            (0..<frameCount).map { i in Float(i < values.count ? values[i] : 0) }
+        }
+
         let pitchClasses = 12
         var blob = Data()
-        blob.append(contentsOf: Array("SFC2".utf8))
+        blob.append(contentsOf: Array("SFC3".utf8))
         var yamlMtime = fileModificationDate(yamlURL)?.timeIntervalSince1970 ?? 0
         var frameCount32 = UInt32(frameCount)
         var duration = data.duration ?? 0
@@ -333,8 +392,12 @@ actor WaveformCache {
         blob.append(Data(bytes: &duration, count: MemoryLayout<Double>.size))
         blob.append(Data(bytes: &pitchCount32, count: MemoryLayout<UInt32>.size))
 
-        appendFloats(data.rms.map(Float.init), to: &blob)
-        appendFloats(data.spectralCentroids.map(Float.init), to: &blob)
+        appendFloats(padded(data.rms), to: &blob)
+        appendFloats(padded(data.spectralCentroids), to: &blob)
+        appendFloats(padded(data.spectralRolloff), to: &blob)
+        appendFloats(padded(data.spectralFlatness), to: &blob)
+        appendFloats(padded(data.spectralContrast), to: &blob)
+        appendFloats(padded(data.zeroCrossingRate), to: &blob)
         let chromaFlat = (0..<frameCount).flatMap { frame in
             let row = frame < data.chroma.count ? data.chroma[frame] : []
             return (0..<pitchClasses).map { pitch in
@@ -362,29 +425,104 @@ actor WaveformCache {
         values.withUnsafeBytes { blob.append(contentsOf: $0) }
     }
 
-    // MARK: - Spectrogram disk cache (STF1 — Mel STFT)
+    // MARK: - Stereo waveform disk cache (WFC2)
 
-    private func readSpectrogramDiskCache(audioURL: URL) -> SpectrogramData? {
-        let cacheURL = spectrogramCacheURL(for: audioURL)
-        guard let data = try? Data(contentsOf: cacheURL), data.count >= 48 else { return nil }
-        guard String(data: data.prefix(4), encoding: .ascii) == "STF1" else { return nil }
+    private func stereoWaveformCacheURL(for audioURL: URL) -> URL {
+        URL(fileURLWithPath: audioURL.path + ".wfc2")
+    }
+
+    private func readStereoWaveformDiskCache(for audioURL: URL) -> StereoWaveformData? {
+        let cacheURL = stereoWaveformCacheURL(for: audioURL)
+        guard let data = try? Data(contentsOf: cacheURL), data.count >= 28 else { return nil }
+        guard String(data: data.prefix(4), encoding: .ascii) == "WFC2" else { return nil }
 
         let sourceMtime = data.withUnsafeBytes { $0.load(fromByteOffset: 4, as: TimeInterval.self) }
         let audioMtime = fileModificationDate(audioURL)?.timeIntervalSince1970 ?? -1
         guard abs(sourceMtime - audioMtime) < 0.001 else { return nil }
 
         let duration = data.withUnsafeBytes { $0.load(fromByteOffset: 12, as: Double.self) }
-        let sampleRate = data.withUnsafeBytes { $0.load(fromByteOffset: 20, as: Double.self) }
-        let bandCount = Int(data.withUnsafeBytes { $0.load(fromByteOffset: 28, as: UInt32.self) })
-        let frameCount = Int(data.withUnsafeBytes { $0.load(fromByteOffset: 32, as: UInt32.self) })
-        let hopSamples = Int(data.withUnsafeBytes { $0.load(fromByteOffset: 36, as: UInt32.self) })
-        let minDB = data.withUnsafeBytes { $0.load(fromByteOffset: 40, as: Float.self) }
-        let maxDB = data.withUnsafeBytes { $0.load(fromByteOffset: 44, as: Float.self) }
+        let binCount = Int(data.withUnsafeBytes { $0.load(fromByteOffset: 20, as: UInt32.self) })
+        guard binCount > 0, binCount <= 16_384 else { return nil }
+
+        let header = 24
+        let channelBytes = binCount * 2 * MemoryLayout<Float>.size
+        guard data.count >= header + channelBytes * 2 else { return nil }
+
+        func readChannel(at offset: Int) -> WaveformData {
+            var maxs = [Float](repeating: 0, count: binCount)
+            var mins = [Float](repeating: 0, count: binCount)
+            data.withUnsafeBytes { ptr in
+                guard let base = ptr.baseAddress else { return }
+                maxs.withUnsafeMutableBytes { dst in
+                    guard let address = dst.baseAddress else { return }
+                    memcpy(address, base.advanced(by: offset), binCount * MemoryLayout<Float>.size)
+                }
+                mins.withUnsafeMutableBytes { dst in
+                    guard let address = dst.baseAddress else { return }
+                    memcpy(
+                        address,
+                        base.advanced(by: offset + binCount * MemoryLayout<Float>.size),
+                        binCount * MemoryLayout<Float>.size
+                    )
+                }
+            }
+            return WaveformData(mins: mins, maxs: maxs, duration: duration)
+        }
+
+        let left = readChannel(at: header)
+        let right = readChannel(at: header + channelBytes)
+        return StereoWaveformData(left: left, right: right, duration: duration)
+    }
+
+    private func writeStereoWaveformDiskCache(for audioURL: URL, data: StereoWaveformData) {
+        let count = data.left.mins.count
+        guard count > 0,
+              count == data.left.maxs.count,
+              count == data.right.mins.count,
+              count == data.right.maxs.count else { return }
+
+        var blob = Data()
+        blob.append(contentsOf: Array("WFC2".utf8))
+        var mtime = fileModificationDate(audioURL)?.timeIntervalSince1970 ?? 0
+        var duration = data.duration
+        var binCount = UInt32(count)
+        blob.append(Data(bytes: &mtime, count: MemoryLayout<TimeInterval>.size))
+        blob.append(Data(bytes: &duration, count: MemoryLayout<Double>.size))
+        blob.append(Data(bytes: &binCount, count: MemoryLayout<UInt32>.size))
+        data.left.maxs.withUnsafeBytes { blob.append(contentsOf: $0) }
+        data.left.mins.withUnsafeBytes { blob.append(contentsOf: $0) }
+        data.right.maxs.withUnsafeBytes { blob.append(contentsOf: $0) }
+        data.right.mins.withUnsafeBytes { blob.append(contentsOf: $0) }
+
+        try? blob.write(to: stereoWaveformCacheURL(for: audioURL), options: .atomic)
+    }
+
+    // MARK: - Spectrogram disk cache (STF2 — Mel STFT + settings fingerprint)
+
+    private func readSpectrogramDiskCache(audioURL: URL, fingerprint: UInt64) -> SpectrogramData? {
+        let cacheURL = spectrogramCacheURL(for: audioURL)
+        guard let data = try? Data(contentsOf: cacheURL), data.count >= 56 else { return nil }
+        guard String(data: data.prefix(4), encoding: .ascii) == "STF2" else { return nil }
+
+        let sourceMtime = data.withUnsafeBytes { $0.load(fromByteOffset: 4, as: TimeInterval.self) }
+        let audioMtime = fileModificationDate(audioURL)?.timeIntervalSince1970 ?? -1
+        guard abs(sourceMtime - audioMtime) < 0.001 else { return nil }
+
+        let storedFingerprint = data.withUnsafeBytes { $0.load(fromByteOffset: 12, as: UInt64.self) }
+        guard storedFingerprint == fingerprint else { return nil }
+
+        let duration = data.withUnsafeBytes { $0.load(fromByteOffset: 20, as: Double.self) }
+        let sampleRate = data.withUnsafeBytes { $0.load(fromByteOffset: 28, as: Double.self) }
+        let bandCount = Int(data.withUnsafeBytes { $0.load(fromByteOffset: 36, as: UInt32.self) })
+        let frameCount = Int(data.withUnsafeBytes { $0.load(fromByteOffset: 40, as: UInt32.self) })
+        let hopSamples = Int(data.withUnsafeBytes { $0.load(fromByteOffset: 44, as: UInt32.self) })
+        let minDB = data.withUnsafeBytes { $0.load(fromByteOffset: 48, as: Float.self) }
+        let maxDB = data.withUnsafeBytes { $0.load(fromByteOffset: 52, as: Float.self) }
 
         guard bandCount > 0, bandCount <= 512,
               frameCount > 0, frameCount <= 500_000 else { return nil }
 
-        let header = 48
+        let header = 56
         let payload = bandCount * frameCount * MemoryLayout<Float>.size
         guard data.count >= header + payload else { return nil }
 
@@ -409,13 +547,14 @@ actor WaveformCache {
         )
     }
 
-    private func writeSpectrogramDiskCache(audioURL: URL, data: SpectrogramData) {
+    private func writeSpectrogramDiskCache(audioURL: URL, fingerprint: UInt64, data: SpectrogramData) {
         guard !data.isEmpty,
               data.powersDB.count == data.bandCount * data.frameCount else { return }
 
         var blob = Data()
-        blob.append(contentsOf: Array("STF1".utf8))
+        blob.append(contentsOf: Array("STF2".utf8))
         var mtime = fileModificationDate(audioURL)?.timeIntervalSince1970 ?? 0
+        var fp = fingerprint
         var duration = data.duration
         var sampleRate = data.sampleRate
         var bandCount = UInt32(data.bandCount)
@@ -424,6 +563,7 @@ actor WaveformCache {
         var minDB = data.minDB
         var maxDB = data.maxDB
         blob.append(Data(bytes: &mtime, count: MemoryLayout<TimeInterval>.size))
+        blob.append(Data(bytes: &fp, count: MemoryLayout<UInt64>.size))
         blob.append(Data(bytes: &duration, count: MemoryLayout<Double>.size))
         blob.append(Data(bytes: &sampleRate, count: MemoryLayout<Double>.size))
         blob.append(Data(bytes: &bandCount, count: MemoryLayout<UInt32>.size))

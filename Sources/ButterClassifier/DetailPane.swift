@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import AppKit
 
 /// Bottom pane: waveform player and editing tools for the selected sample.
 struct DetailPane: View {
@@ -30,11 +31,15 @@ struct DetailPane: View {
     /// default and closed again when another sample is selected (the pane is rebuilt per sample).
     @State private var showOnsetTuner = false
     @AppStorage("waveformMode") private var waveformModeRaw = WaveformMode.original.rawValue
-    @AppStorage("ribbonTintSource") private var ribbonTintRaw = GlassTintSource.pitch.rawValue
     @AppStorage(WaveformColorTheme.storageKey) private var waveformThemeID = WaveformColorTheme.system.id
     @AppStorage("waveformPaneHeight") private var storedWaveformPaneHeight = 150.0
+    @AppStorage("snapToZeroCrossings") private var snapToZeroCrossings = true
+    @AppStorage("liveWaveformOverlay") private var liveOverlayRaw = LiveSpectrumAnalyzer.Overlay.none.rawValue
     @State private var liveWaveformHeight: CGFloat?
     @State private var renderModel: WaveformRenderModel = .empty
+    @State private var spectrogramSettings = SpectrogramSettings.load()
+    @State private var showSpectrogramSettings = false
+    @State private var zeroCrossings: ZeroCrossingIndex?
     @State private var keyboardHandler = EditorKeyboardHandler()
     @State private var statusMessage = ""
     @State private var classifyMode = false
@@ -61,11 +66,7 @@ struct DetailPane: View {
     }
 
     private var waveformMode: WaveformMode {
-        WaveformMode(rawValue: waveformModeRaw) ?? .original
-    }
-
-    private var ribbonTint: GlassTintSource {
-        GlassTintSource(rawValue: ribbonTintRaw) ?? .pitch
+        WaveformMode.migrated(waveformModeRaw)
     }
 
     private var waveformTheme: ResolvedWaveformTheme {
@@ -109,7 +110,7 @@ struct DetailPane: View {
                 mode: waveformMode,
                 theme: waveformTheme,
                 renderModel: renderModel,
-                ribbonTint: ribbonTint,
+                ribbonTint: waveformMode.ribbonTint ?? .pitch,
                 classifyMode: classifyMode,
                 editableOnsets: $editableOnsets,
                 loopRange: $loopRange,
@@ -214,6 +215,13 @@ struct DetailPane: View {
         .task(id: sample.path) {
             await watchExternalEdits()
         }
+        .task(id: sample.path) {
+            zeroCrossings = nil
+            let path = sample.path
+            let index = await ZeroCrossingCache.shared.index(for: sample.url)
+            guard !Task.isCancelled, sample.path == path else { return }
+            zeroCrossings = index
+        }
         .onChange(of: sample.yamlModifiedAt) { _, _ in
             // Re-analysis rewrote the sidecar: pick up its onsets.
             rescanPending = false
@@ -226,12 +234,13 @@ struct DetailPane: View {
         .onChange(of: showOnsetTuner) { _, shown in
             if !shown { clearOnsetPreview() }
         }
-        .task(id: "\(sample.path)|\(waveformModeRaw)|\(sample.yamlModifiedAt?.timeIntervalSince1970 ?? 0)") {
+        .task(id: "\(sample.path)|\(waveformModeRaw)|\(sample.yamlModifiedAt?.timeIntervalSince1970 ?? 0)|\(spectrogramSettings.fingerprint)") {
             let path = sample.path
             let url = sample.url
             let yamlURL = sample.yamlURL
             let mode = waveformMode
             let analyzed = sample.isAnalyzed
+            let specSettings = spectrogramSettings
 
             let quick = await WaveformRenderModel.loadWaveformOnly(url: url, mode: mode)
             guard !Task.isCancelled, sample.path == path else { return }
@@ -241,9 +250,13 @@ struct DetailPane: View {
                 // Let the list/scan breathe before the STFT pass.
                 try? await Task.sleep(nanoseconds: 30_000_000)
                 guard !Task.isCancelled, sample.path == path else { return }
-                let full = await WaveformRenderModel.loadSpectrogram(url: url)
+                let full = await WaveformRenderModel.loadSpectrogram(url: url, settings: specSettings)
                 guard !Task.isCancelled, sample.path == path else { return }
                 renderModel = full
+                return
+            }
+
+            if mode == .stereoOverlay {
                 return
             }
 
@@ -252,7 +265,8 @@ struct DetailPane: View {
                 url: url,
                 yamlURL: yamlURL,
                 mode: mode,
-                isAnalyzed: analyzed
+                isAnalyzed: analyzed,
+                spectrogramSettings: specSettings
             )
             guard !Task.isCancelled, sample.path == path else { return }
             renderModel = full
@@ -594,7 +608,7 @@ struct DetailPane: View {
             statusMessage = "Click the waveform to place the cursor, then Add Onset"
             return
         }
-        let t = player.currentTime
+        let t = snapEditTime(player.currentTime)
         if let existing = editableOnsets.first(where: { abs($0 - t) < 0.01 }) {
             statusMessage = String(format: "Onset already at cursor (%.3fs)", existing)
             return
@@ -604,6 +618,16 @@ struct DetailPane: View {
         editableOnsets.append(t)
         editableOnsets.sort()
         classifyMode = true
+    }
+
+    /// Snap edited times to a nearby zero crossing (Settings; hold Option to bypass).
+    private func snapEditTime(_ time: Double) -> Double {
+        guard snapToZeroCrossings,
+              !NSEvent.modifierFlags.contains(.option),
+              let index = zeroCrossings else {
+            return time
+        }
+        return index.snap(time)
     }
 
     private func deleteNearestOnset() {
@@ -723,9 +747,18 @@ struct DetailPane: View {
     private var waveformModeBar: some View {
         FlowLayout(spacing: 10, rowSpacing: 8) {
             waveformModePicker.toolbarCluster()
-            if waveformMode == .ribbon {
-                ribbonTintPicker.toolbarCluster()
+            if waveformMode == .spectrogram {
+                Button {
+                    showSpectrogramSettings = true
+                } label: {
+                    Image(systemName: "gearshape")
+                }
+                .buttonStyle(.borderless)
+                .help("Spectrogram settings (FFT, Mel bands, dynamic range)")
+                .accessibilityLabel("Spectrogram settings")
+                .toolbarCluster()
             }
+            liveOverlayPicker.toolbarCluster()
             if waveformMode.needsAnalysis && !renderModel.hasSpectralData {
                 Text("Analyze for \(waveformMode.label.lowercased()) view")
                     .font(.caption2)
@@ -742,6 +775,12 @@ struct DetailPane: View {
             waveformThemeMenu.toolbarCluster()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .sheet(isPresented: $showSpectrogramSettings) {
+            SpectrogramSettingsSheet(settings: $spectrogramSettings)
+                .onDisappear {
+                    spectrogramSettings.save()
+                }
+        }
     }
 
     private var waveformModePicker: some View {
@@ -755,24 +794,58 @@ struct DetailPane: View {
         }
         .pickerStyle(.segmented)
         .labelsHidden()
-        .help("Orig / Super / Glass (pitch) / Timbre (SSP-style) / Chroma / Ribbon / Spec. Glass, Timbre, Chroma, Ribbon need Analyze.")
+        .help("Orig / Super / L·R / Glass / Timbre / Chroma / Rib·P / Rib·T / Bands / Feat / Spec. Analysis modes need Analyze. Live overlays are separate.")
         .accessibilityLabel("Waveform display mode")
     }
 
-    private var ribbonTintPicker: some View {
-        Picker("Ribbon tint", selection: Binding(
-            get: { ribbonTint },
-            set: { ribbonTintRaw = $0.rawValue }
-        )) {
-            ForEach(GlassTintSource.allCases) { source in
-                Text(source.label).tag(source)
+    private var liveOverlayPicker: some View {
+        let current = LiveSpectrumAnalyzer.Overlay.migrated(liveOverlayRaw)
+        return HStack(spacing: 4) {
+            Button {
+                cycleLiveOverlay(-1)
+            } label: {
+                Image(systemName: "chevron.left")
             }
+            .buttonStyle(.borderless)
+            .help("Previous live overlay (⌘[)")
+            .keyboardShortcut("[", modifiers: .command)
+
+            Menu {
+                ForEach(LiveSpectrumAnalyzer.Overlay.allCases) { overlay in
+                    Button(overlay.label) {
+                        liveOverlayRaw = overlay.rawValue
+                    }
+                }
+            } label: {
+                Text("Live: \(current.shortLabel)")
+                    .font(.caption)
+                    .frame(minWidth: 72, alignment: .leading)
+            }
+            .menuStyle(.borderlessButton)
+            .help("Live playback overlay: WIGG, RTA, OCT, FALL, VUH/VUV, PHAS, WIDE, BAL, SPLT, PERS, ENV, CRST, BEAT, FLASH (soft wash on onset).")
+            .accessibilityLabel("Live waveform overlay")
+
+            Button {
+                cycleLiveOverlay(1)
+            } label: {
+                Image(systemName: "chevron.right")
+            }
+            .buttonStyle(.borderless)
+            .help("Next live overlay (⌘])")
+            .keyboardShortcut("]", modifiers: .command)
         }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .frame(maxWidth: 160)
-        .help("Ribbon color: Pitch (harmonic chroma) or Timbre (SSP-style band energy). Pitch falls back to Timbre on flat drums.")
-        .accessibilityLabel("Ribbon tint source")
+    }
+
+    private func cycleLiveOverlay(_ delta: Int) {
+        let current = LiveSpectrumAnalyzer.Overlay.migrated(liveOverlayRaw)
+        // Cycle includes None at the end of allCases.
+        let all = LiveSpectrumAnalyzer.Overlay.allCases
+        guard let idx = all.firstIndex(of: current) else {
+            liveOverlayRaw = LiveSpectrumAnalyzer.Overlay.none.rawValue
+            return
+        }
+        let next = (idx + delta + all.count) % all.count
+        liveOverlayRaw = all[next].rawValue
     }
 
     private var waveformZoomControls: some View {

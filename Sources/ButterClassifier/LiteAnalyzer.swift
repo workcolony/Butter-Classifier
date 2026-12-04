@@ -10,19 +10,38 @@ enum LiteAnalyzer {
         var errorDescription: String? { message }
     }
 
+    enum WriteOutcome: Sendable {
+        case wrote
+        case skipped(existing: SidecarOwnership.Analyzer)
+    }
+
     /// Analyzes `path` and writes `path.yaml` (analyzer: srdp-lite).
-    static func writeSidecar(path: String, density: AnalysisSettings.OnsetDensity) throws {
+    /// Without `force`, refuses to replace an existing sidecar (Butter or lite).
+    @discardableResult
+    static func writeSidecar(
+        path: String,
+        density: AnalysisSettings.OnsetDensity,
+        force: Bool = false
+    ) throws -> WriteOutcome {
+        let yamlPath = path + ".yaml"
+        switch SidecarOwnership.decision(yamlPath: yamlPath, writing: .lite, force: force) {
+        case .skip(let existing):
+            return .skipped(existing: existing)
+        case .write:
+            break
+        }
+
         let (pcm, sampleRate) = try decodeMono(path: path)
         var analysis = BLAnalysis()
         guard pcm.withUnsafeBufferPointer({
             bl_analyze($0.baseAddress, pcm.count, 1, sampleRate, density.liteLevel, &analysis)
         }) == 0 else { throw Failure(message: "lite analysis failed") }
         defer { bl_free(&analysis) }
-        let yamlPath = path + ".yaml"
         try? FileManager.default.removeItem(atPath: yamlPath)
         guard bl_write_yaml(yamlPath, &analysis, sampleRate, density.liteLevel) == 0 else {
             throw Failure(message: "could not write \(yamlPath)")
         }
+        return .wrote
     }
 
     /// Interior onset times (seconds) chosen by lite, without the 0.0 anchor.

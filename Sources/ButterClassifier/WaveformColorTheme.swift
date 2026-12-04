@@ -58,6 +58,10 @@ struct ResolvedWaveformTheme: Equatable {
     var onsetActiveCore: Color
     var glassTintOpacity: Double
     var spectrogramColormap: SpectrogramColormap
+    /// Stereo overlay L (default cyan) / R (default magenta).
+    var stereoLeft: Color
+    var stereoRight: Color
+    var stereoFillOpacity: Double
 }
 
 struct WaveformColorTheme: Identifiable, Equatable {
@@ -1090,7 +1094,10 @@ struct WaveformColorTheme: Identifiable, Equatable {
                 onsetActiveGlow: onsetActiveGlow.color(accent: accent),
                 onsetActiveCore: onsetActiveCore.color(accent: accent),
                 glassTintOpacity: glassTintOpacity,
-                spectrogramColormap: spectrogram
+                spectrogramColormap: spectrogram,
+                stereoLeft: Color(red: 0.20, green: 0.85, blue: 0.95),
+                stereoRight: Color(red: 0.95, green: 0.25, blue: 0.75),
+                stereoFillOpacity: 0.45
             )
         }
     }
