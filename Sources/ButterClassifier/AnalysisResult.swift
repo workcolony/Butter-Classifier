@@ -14,17 +14,24 @@ struct AnalysisResult {
 
     var duration: Double?
     var bpm: Double?
+    /// Detected key from chroma_cens, e.g. `"Am"` / `"F#"`.
+    var keyEst: String?
     var loudnessLUFS: Double?
     var kickiness: Double?
     var swing8th: Double?
     var swing16th: Double?
     var pitchSalience: Double?
     var sampleRate: Int?
+    /// Which engine and settings wrote the sidecar (absent in sidecars from before engines existed).
+    var analyzer: String?
+    var onsetMode: String?
+    var onsetDensity: String?
     var onsetTimes: [Double] = []
     var rms: [Double] = []
     var spectralCentroids: [Double] = []
     var chroma: [[Double]] = []
     var chromaSmooth: [(hue: Double, saturation: Double, lightness: Double)] = []
+    var timbreSmooth: [(hue: Double, saturation: Double, lightness: Double)] = []
     var onsetInfos: [OnsetInfo] = []
 
     struct OnsetInfo {
@@ -38,9 +45,31 @@ struct AnalysisResult {
         load(from: url, mode: .full)
     }
 
+    private static let scalarKeys: Set<String> = [
+        "duration", "bpm_est", "key_est", "integrated_loudness_ebur128", "kickiness",
+        "avg_swing_8th", "avg_swing_16th", "pitch_salience", "sample_rate",
+        "analyzer", "onset_mode", "onset_density",
+    ]
+
+    /// Top-level keys each mode reads; everything else (MFCC, CENS, cepstrum, HPCP, …) is
+    /// dropped before parsing — full Butter sidecars are 1–9 MB and took Yams seconds.
+    private static func keys(for mode: LoadMode) -> Set<String> {
+        switch mode {
+        case .full:
+            return scalarKeys.union([
+                "onset_times", "rms", "spectral_centroids", "chroma",
+                "chroma_smooth", "timbre_smooth", "onset_infos",
+            ])
+        case .index:
+            return scalarKeys.union(["rms", "spectral_centroids"])
+        case .tagging:
+            return scalarKeys.union(["onset_times", "onset_infos"])
+        }
+    }
+
     static func load(from url: URL, mode: LoadMode) -> AnalysisResult? {
-        guard let text = try? String(contentsOf: url, encoding: .utf8),
-              let root = try? Yams.load(yaml: text) as? [String: Any] else {
+        guard let data = try? Data(contentsOf: url),
+              let root = try? Yams.load(yaml: YAMLValues.keepingTopLevelKeys(keys(for: mode), in: data)) as? [String: Any] else {
             return nil
         }
 
@@ -62,12 +91,19 @@ struct AnalysisResult {
         var r = AnalysisResult()
         r.duration = num("duration")
         r.bpm = num("bpm_est")
+        if let key = root["key_est"] as? String {
+            let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            r.keyEst = trimmed.isEmpty ? nil : trimmed
+        }
         r.loudnessLUFS = num("integrated_loudness_ebur128")
         r.kickiness = num("kickiness")
         r.swing8th = num("avg_swing_8th")
         r.swing16th = num("avg_swing_16th")
         r.pitchSalience = num("pitch_salience")
-        r.sampleRate = root["sample_rate"] as? Int
+        r.sampleRate = num("sample_rate").map { Int($0.rounded()) }
+        r.analyzer = root["analyzer"] as? String
+        r.onsetMode = root["onset_mode"] as? String
+        r.onsetDensity = root["onset_density"] as? String
 
         switch mode {
         case .full:
@@ -81,11 +117,22 @@ struct AnalysisResult {
                 }.filter { $0.count == 12 }
             }
             if let smoothFrames = root["chroma_smooth"] as? [[Any]] {
-                r.chromaSmooth = smoothFrames.compactMap { frame in
-                    let values = numArray(frame as Any?)
-                    guard values.count >= 3 else { return nil }
-                    return (hue: values[0], saturation: values[1], lightness: values[2])
-                }
+                r.chromaSmooth = parseHSLFrames(smoothFrames, numArray: numArray)
+            }
+            if let timbreFrames = root["timbre_smooth"] as? [[Any]] {
+                r.timbreSmooth = parseHSLFrames(timbreFrames, numArray: numArray)
+            }
+            // Lite used to write only chroma_smooth for its band-energy series.
+            let analyzerName = (r.analyzer ?? "").lowercased()
+            let isLiteSidecar = analyzerName.contains("lite") || r.onsetMode == "lite"
+            if r.timbreSmooth.isEmpty, !r.chromaSmooth.isEmpty, isLiteSidecar || r.chroma.isEmpty {
+                r.timbreSmooth = r.chromaSmooth
+            }
+            if r.timbreSmooth.isEmpty {
+                r.timbreSmooth = Self.synthesizeTimbre(
+                    rms: r.rms,
+                    centroids: r.spectralCentroids
+                )
             }
             if let infos = root["onset_infos"] as? [[String: Any]] {
                 r.onsetInfos = parseOnsetInfos(infos, numArray: numArray)
@@ -100,6 +147,43 @@ struct AnalysisResult {
             }
         }
         return r
+    }
+
+    private static func parseHSLFrames(
+        _ frames: [[Any]],
+        numArray: (Any?) -> [Double]
+    ) -> [(hue: Double, saturation: Double, lightness: Double)] {
+        frames.compactMap { frame in
+            let values = numArray(frame as Any?)
+            guard values.count >= 3 else { return nil }
+            return (hue: values[0], saturation: values[1], lightness: values[2])
+        }
+    }
+
+    /// Approximate SSP/lite Timbre Glass from rms + centroids when `timbre_smooth` is absent.
+    private static func synthesizeTimbre(
+        rms: [Double],
+        centroids: [Double]
+    ) -> [(hue: Double, saturation: Double, lightness: Double)] {
+        let count = max(rms.count, centroids.count)
+        guard count > 0 else { return [] }
+        let maxR = max(rms.max() ?? 0.001, 0.001)
+        return (0..<count).map { i in
+            let r = i < rms.count ? rms[i] : 0
+            let c = i < centroids.count ? centroids[i] : 1000
+            let hue: Double
+            if c < 300 {
+                hue = 30
+            } else if c < 3000 {
+                let t = (c - 300) / 2700
+                hue = 30 + t * 150
+            } else {
+                let t = min(1, (c - 3000) / 9000)
+                hue = 180 + t * 120
+            }
+            let light = min(0.7, (r / maxR) * 0.55 + 0.08)
+            return (hue: hue, saturation: 0.45, lightness: light)
+        }
     }
 
     private static func parseOnsetInfos(

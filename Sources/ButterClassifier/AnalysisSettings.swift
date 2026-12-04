@@ -53,6 +53,80 @@ enum AnalysisSettings {
         min(max(value, 1), safeMaxParallelWorkers)
     }
 
+    /// How many onsets the analyzer keeps; mirrors ONSET_DENSITIES in audio_analyzer.py.
+    enum OnsetDensity: String, CaseIterable, Identifiable {
+        case relax = "RELAX", loose = "LOOSE", med = "MED", tight = "TIGHT", busy = "BUSY"
+        var id: String { rawValue }
+        var label: String { rawValue.capitalized }
+    }
+
+    /// `leveled` adds the band-leveled detector for gentle attacks (pads, swells).
+    enum OnsetMode: String, CaseIterable, Identifiable {
+        case standard, leveled
+        var id: String { rawValue }
+        var label: String { self == .standard ? "Standard" : "Leveled (gentle attacks)" }
+    }
+
+    /// Which analyzer writes the sidecar.
+    enum Engine: String, CaseIterable, Identifiable {
+        /// Full Python analysis with Butter's onset detection.
+        case butter
+        /// In-app SRDP-lite only: instant, no Python; no MFCC/chroma/swing/LUFS.
+        case lite
+        /// Full Python analysis around onsets chosen by SRDP-lite.
+        case liteButter = "lite+butter"
+        var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .butter: return "Butter"
+            case .lite: return "Lite (fast, no Python)"
+            case .liteButter: return "Lite + Butter (lite onsets, full analysis)"
+            }
+        }
+        var shortLabel: String {
+            switch self {
+            case .butter: return "Butter"
+            case .lite: return "Lite"
+            case .liteButter: return "Lite+Butter"
+            }
+        }
+        /// The engine named by a sidecar's `analyzer:` key; sidecars older than engines are Butter.
+        init(analyzer: String?) {
+            switch analyzer {
+            case "srdp-lite": self = .lite
+            case "butter+lite": self = .liteButter
+            default: self = .butter
+            }
+        }
+        /// Lite picks the onsets, so a lite preview shows what a re-scan will keep.
+        var previewsWithLite: Bool { self != .butter }
+    }
+
+    static let engineKey = "analysisEngine"
+
+    static var engine: Engine {
+        UserDefaults.standard.string(forKey: engineKey).flatMap(Engine.init) ?? .butter
+    }
+
+    /// When on, a forced re-analyze drops `onset_times` from the edits sidecar so the new
+    /// analysis onsets show (edited onsets otherwise always win).
+    static let reanalyzeReplacesEditedOnsetsKey = "reanalyzeReplacesEditedOnsets"
+
+    static var reanalyzeReplacesEditedOnsets: Bool {
+        UserDefaults.standard.object(forKey: reanalyzeReplacesEditedOnsetsKey) as? Bool ?? true
+    }
+
+    static let onsetDensityKey = "onsetDensity"
+    static let onsetModeKey = "onsetMode"
+
+    static var onsetDensity: OnsetDensity {
+        UserDefaults.standard.string(forKey: onsetDensityKey).flatMap(OnsetDensity.init) ?? .med
+    }
+
+    static var onsetMode: OnsetMode {
+        UserDefaults.standard.string(forKey: onsetModeKey).flatMap(OnsetMode.init) ?? .standard
+    }
+
     /// Reads the saved parallel-worker preference, falling back to the default.
     static func resolvedParallelWorkers() -> Int {
         let stored = UserDefaults.standard.integer(forKey: "parallelWorkers")

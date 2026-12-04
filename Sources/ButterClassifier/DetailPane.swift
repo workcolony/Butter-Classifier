@@ -11,8 +11,26 @@ struct DetailPane: View {
     @Binding var selection: ClosedRange<Double>?
     var onFilesChanged: () -> Void
     var onEditsChanged: (String) -> Void
+    /// Re-analyze this file with the current engine/density settings.
+    var onRescan: () -> Void = {}
+    /// Butter onsets for a file with the current settings, without writing a sidecar.
+    var onPreviewButterOnsets: (String) async -> [Double]? = { _ in nil }
 
+    @AppStorage(AnalysisSettings.engineKey) private var engineRaw = AnalysisSettings.Engine.butter.rawValue
+    @AppStorage(AnalysisSettings.onsetModeKey) private var onsetModeRaw = AnalysisSettings.OnsetMode.standard.rawValue
+    @AppStorage(AnalysisSettings.onsetDensityKey) private var onsetDensityRaw = AnalysisSettings.OnsetDensity.med.rawValue
+    /// Engine/mode/density recorded in the current sidecar.
+    @State private var onsetProvenance = OnsetProvenance()
+    /// Unsaved lite onsets for the current settings, drawn over the waveform until Keep/Revert.
+    @State private var previewOnsets: [Double]?
+    @State private var previewTask: Task<Void, Never>?
+    @State private var previewLoading = false
+    @State private var rescanPending = false
+    /// The tuner is for trying settings on one file before batching a library: hidden by
+    /// default and closed again when another sample is selected (the pane is rebuilt per sample).
+    @State private var showOnsetTuner = false
     @AppStorage("waveformMode") private var waveformModeRaw = WaveformMode.original.rawValue
+    @AppStorage("ribbonTintSource") private var ribbonTintRaw = GlassTintSource.pitch.rawValue
     @AppStorage(WaveformColorTheme.storageKey) private var waveformThemeID = WaveformColorTheme.system.id
     @AppStorage("waveformPaneHeight") private var storedWaveformPaneHeight = 150.0
     @State private var liveWaveformHeight: CGFloat?
@@ -46,6 +64,10 @@ struct DetailPane: View {
         WaveformMode(rawValue: waveformModeRaw) ?? .original
     }
 
+    private var ribbonTint: GlassTintSource {
+        GlassTintSource(rawValue: ribbonTintRaw) ?? .pitch
+    }
+
     private var waveformTheme: ResolvedWaveformTheme {
         WaveformColorTheme.theme(id: waveformThemeID).resolved()
     }
@@ -76,6 +98,8 @@ struct DetailPane: View {
                 onsetCount: editableOnsets.count,
                 bpmOverride: edits.bpmOverride,
                 keyOverride: edits.keyOverride,
+                playbackRate: Double(player.playbackRate),
+                playbackPitch: Double(player.playbackPitch),
                 statusMessage: statusMessage
             )
             waveformModeBar
@@ -85,6 +109,7 @@ struct DetailPane: View {
                 mode: waveformMode,
                 theme: waveformTheme,
                 renderModel: renderModel,
+                ribbonTint: ribbonTint,
                 classifyMode: classifyMode,
                 editableOnsets: $editableOnsets,
                 loopRange: $loopRange,
@@ -95,13 +120,30 @@ struct DetailPane: View {
                 onWillChangeOnsets: recordClassifyCheckpoint,
                 onWillChangeLoop: recordClassifyCheckpoint,
                 onSelectionDragBegan: { keyboardHandler.shiftSession.reset() },
-                onPlaybackRegionChanged: syncPlaybackRegion
+                onPlaybackRegionChanged: syncPlaybackRegion,
+                previewOnsets: previewOnsets
             )
             .frame(height: displayWaveformHeight)
             .animation(nil, value: displayWaveformHeight)
             waveformResizeHandle
+            if showOnsetTuner {
+                OnsetTuningBar(
+                    engineRaw: $engineRaw,
+                    onsetModeRaw: $onsetModeRaw,
+                    onsetDensityRaw: $onsetDensityRaw,
+                    provenance: onsetProvenance,
+                    isAnalyzed: sample.isAnalyzed,
+                    hasEditedOnsets: edits.onsetTimes != nil,
+                    previewCount: previewOnsets?.count,
+                    previewLoading: previewLoading,
+                    rescanPending: rescanPending,
+                    onRescan: rescan,
+                    onRevertPreview: clearOnsetPreview
+                )
+            }
             ClassificationBar(
                 classifyMode: $classifyMode,
+                showOnsetTuner: $showOnsetTuner,
                 bpmOverrideText: $bpmOverrideText,
                 keyOverrideText: $keyOverrideText,
                 hasLoop: loopRange != nil,
@@ -165,12 +207,26 @@ struct DetailPane: View {
                 storedWaveformPaneHeight = Double(waveformMinHeight)
             }
             player.playbackRegion = nil
+            clearOnsetPreview()
+            rescanPending = false
             loadEdits()
         }
         .task(id: sample.path) {
             await watchExternalEdits()
         }
-        .task(id: "\(sample.path)|\(waveformModeRaw)") {
+        .onChange(of: sample.yamlModifiedAt) { _, _ in
+            // Re-analysis rewrote the sidecar: pick up its onsets.
+            rescanPending = false
+            clearOnsetPreview()
+            loadEdits()
+        }
+        .onChange(of: onsetDensityRaw) { _, _ in refreshOnsetPreview() }
+        .onChange(of: engineRaw) { _, _ in refreshOnsetPreview() }
+        .onChange(of: onsetModeRaw) { _, _ in refreshOnsetPreview() }
+        .onChange(of: showOnsetTuner) { _, shown in
+            if !shown { clearOnsetPreview() }
+        }
+        .task(id: "\(sample.path)|\(waveformModeRaw)|\(sample.yamlModifiedAt?.timeIntervalSince1970 ?? 0)") {
             let path = sample.path
             let url = sample.url
             let yamlURL = sample.yamlURL
@@ -227,6 +283,37 @@ struct DetailPane: View {
         .onChange(of: classifyMode) { _, isOn in
             if !isOn { commitOnsetEdits() }
         }
+        .onChange(of: player.playbackRate) { _, rate in
+            syncBpmFieldFromPlaybackRate(Double(rate))
+        }
+        .onChange(of: player.playbackPitch) { _, pitch in
+            syncKeyFieldFromPlaybackPitch(Double(pitch))
+        }
+    }
+
+    /// Keep the BPM target field aligned with playback speed (#10 follow).
+    private func syncBpmFieldFromPlaybackRate(_ rate: Double) {
+        guard let native = sample.bpm, native > 0 else { return }
+        if abs(rate - 1) < 0.001 {
+            let restored = edits.bpmOverride.map { String(format: "%.1f", $0) } ?? ""
+            if bpmOverrideText != restored { bpmOverrideText = restored }
+            return
+        }
+        let next = String(format: "%.1f", MusicalTranspose.effectiveBpm(native: native, rate: rate))
+        if bpmOverrideText != next { bpmOverrideText = next }
+    }
+
+    /// Keep the Key target field aligned with playback pitch (#10 follow).
+    private func syncKeyFieldFromPlaybackPitch(_ pitch: Double) {
+        guard let native = sample.nativeKey else { return }
+        if abs(pitch - 1) < 0.001 {
+            let restored = edits.keyOverride ?? ""
+            if keyOverrideText != restored { keyOverrideText = restored }
+            return
+        }
+        let semitones = MusicalTranspose.semitones(fromPitchRatio: pitch)
+        let next = MusicalTranspose.transposeKey(native, semitones: semitones) ?? native
+        if keyOverrideText != next { keyOverrideText = next }
     }
 
     private func syncPlaybackRegion(_ newSelection: ClosedRange<Double>?) {
@@ -318,20 +405,79 @@ struct DetailPane: View {
         bpmOverrideText = edits.bpmOverride.map { String(format: "%.1f", $0) } ?? ""
         keyOverrideText = edits.keyOverride ?? ""
         cachedAnalyzedOnsets = []
+        let placeholderOnsets = editableOnsets
 
         Task {
-            let onsets = await Task.detached(priority: .utility) {
-                AnalysisResult.load(from: yamlURL, mode: .tagging)?.onsetTimes ?? []
+            let result = await Task.detached(priority: .utility) {
+                AnalysisResult.load(from: yamlURL, mode: .tagging)
             }.value
+            let onsets = result?.onsetTimes ?? []
             guard !Task.isCancelled, activeSamplePath == path else {
                 await MainActor.run { suppressAutoPersistEdits = false }
                 return
             }
+            onsetProvenance = OnsetProvenance(result)
             cachedAnalyzedOnsets = onsets
-            editableOnsets = sanitizedOnsets(edits.effectiveOnsets(fallback: onsets))
+            // Onsets added or moved while the sidecar loaded win over the loaded ones.
+            let editedWhileLoading = editableOnsets != placeholderOnsets
+            if !editedWhileLoading {
+                editableOnsets = sanitizedOnsets(edits.effectiveOnsets(fallback: onsets))
+            }
             await Task.yield()
             guard !Task.isCancelled, activeSamplePath == path else { return }
             suppressAutoPersistEdits = false
+            if editedWhileLoading { schedulePersistEdits() }
+        }
+    }
+
+    private func rescan() {
+        clearOnsetPreview()
+        rescanPending = true
+        onRescan()
+        // A failed analysis never rewrites the sidecar, which is what clears this.
+        let path = sample.path
+        Task {
+            try? await Task.sleep(nanoseconds: 120_000_000_000)
+            if activeSamplePath == path { rescanPending = false }
+        }
+    }
+
+    private func clearOnsetPreview() {
+        previewTask?.cancel()
+        previewTask = nil
+        previewOnsets = nil
+        previewLoading = false
+    }
+
+    /// Settings changed in the tuner: show the onsets a re-analyze would keep, without writing.
+    /// Lite runs in-app (~50 ms); Butter asks a Python worker for onsets only (well under a second warm).
+    private func refreshOnsetPreview() {
+        previewTask?.cancel()
+        guard showOnsetTuner else {
+            clearOnsetPreview()
+            return
+        }
+        let engine = AnalysisSettings.Engine(rawValue: engineRaw) ?? .butter
+        let path = sample.path
+        let density = AnalysisSettings.OnsetDensity(rawValue: onsetDensityRaw) ?? .med
+        let previewButter = onPreviewButterOnsets
+        previewLoading = true
+        previewTask = Task {
+            let onsets: [Double]?
+            if engine.previewsWithLite {
+                onsets = await Task.detached(priority: .userInitiated) {
+                    (try? LiteAnalyzer.onsets(path: path, density: density)).map { [0] + $0 }
+                }.value
+            } else {
+                onsets = await previewButter(path)
+            }
+            guard !Task.isCancelled, activeSamplePath == path else { return }
+            previewLoading = false
+            if let onsets {
+                previewOnsets = onsets
+            } else {
+                statusMessage = "Couldn't preview onsets for this file"
+            }
         }
     }
 
@@ -444,8 +590,16 @@ struct DetailPane: View {
     }
 
     private func addOnsetAtPlayhead() {
-        let t = player.loadedPath == sample.path ? player.currentTime : 0
-        guard !editableOnsets.contains(where: { abs($0 - t) < 0.01 }) else { return }
+        guard player.loadedPath == sample.path else {
+            statusMessage = "Click the waveform to place the cursor, then Add Onset"
+            return
+        }
+        let t = player.currentTime
+        if let existing = editableOnsets.first(where: { abs($0 - t) < 0.01 }) {
+            statusMessage = String(format: "Onset already at cursor (%.3fs)", existing)
+            return
+        }
+        statusMessage = ""
         recordClassifyCheckpoint()
         editableOnsets.append(t)
         editableOnsets.sort()
@@ -496,8 +650,34 @@ struct DetailPane: View {
 
     private func applyScalars() {
         recordClassifyCheckpoint()
+        applyTempoKeyToPlaybackFX()
         persistEdits()
         statusMessage = "Saved classification edits"
+    }
+
+    /// Back-solve playback rate/pitch from target BPM/Key fields (#10).
+    private func applyTempoKeyToPlaybackFX() {
+        let linked = UserDefaults.standard.object(forKey: "playbackFXLocked") as? Bool ?? false
+        let bpmText = bpmOverrideText.trimmingCharacters(in: .whitespaces)
+        let keyText = keyOverrideText.trimmingCharacters(in: .whitespaces)
+        let bpmRate: Double? = {
+            guard let target = Double(bpmText), target > 0, let native = sample.bpm, native > 0 else { return nil }
+            return MusicalTranspose.rate(forTargetBpm: target, native: native)
+        }()
+        let pitchRatio: Double? = {
+            guard !keyText.isEmpty, let nativeKey = sample.nativeKey else { return nil }
+            return MusicalTranspose.pitchRatio(fromKey: nativeKey, to: keyText)
+        }()
+
+        if let rate = bpmRate {
+            player.playbackRate = Float(rate)
+            // Tape-link only when the other axis wasn't given its own target.
+            if linked, pitchRatio == nil { player.playbackPitch = Float(rate) }
+        }
+        if let ratio = pitchRatio {
+            player.playbackPitch = Float(ratio)
+            if linked, bpmRate == nil { player.playbackRate = Float(ratio) }
+        }
     }
 
     private func onsetsDiffer(_ edited: [Double], from analyzed: [Double]) -> Bool {
@@ -543,6 +723,9 @@ struct DetailPane: View {
     private var waveformModeBar: some View {
         FlowLayout(spacing: 10, rowSpacing: 8) {
             waveformModePicker.toolbarCluster()
+            if waveformMode == .ribbon {
+                ribbonTintPicker.toolbarCluster()
+            }
             if waveformMode.needsAnalysis && !renderModel.hasSpectralData {
                 Text("Analyze for \(waveformMode.label.lowercased()) view")
                     .font(.caption2)
@@ -572,7 +755,24 @@ struct DetailPane: View {
         }
         .pickerStyle(.segmented)
         .labelsHidden()
-        .help("Original / Supersample / Glass / Chroma / Ribbon / Spec (Mel STFT). Glass/Chroma/Ribbon need Analyze.")
+        .help("Orig / Super / Glass (pitch) / Timbre (SSP-style) / Chroma / Ribbon / Spec. Glass, Timbre, Chroma, Ribbon need Analyze.")
+        .accessibilityLabel("Waveform display mode")
+    }
+
+    private var ribbonTintPicker: some View {
+        Picker("Ribbon tint", selection: Binding(
+            get: { ribbonTint },
+            set: { ribbonTintRaw = $0.rawValue }
+        )) {
+            ForEach(GlassTintSource.allCases) { source in
+                Text(source.label).tag(source)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(maxWidth: 160)
+        .help("Ribbon color: Pitch (harmonic chroma) or Timbre (SSP-style band energy). Pitch falls back to Timbre on flat drums.")
+        .accessibilityLabel("Ribbon tint source")
     }
 
     private var waveformZoomControls: some View {
@@ -668,8 +868,158 @@ private extension Comparable {
 
 // MARK: - Classification bar
 
+/// Which engine, scan mode and density wrote the current sidecar's onsets.
+struct OnsetProvenance: Equatable {
+    var analyzed = false
+    var recorded = false
+    var engine: AnalysisSettings.Engine = .butter
+    var mode: String?
+    var density: String?
+
+    init() {}
+
+    init(_ result: AnalysisResult?) {
+        guard let result else { return }
+        analyzed = true
+        recorded = result.analyzer != nil || result.onsetDensity != nil
+        engine = AnalysisSettings.Engine(analyzer: result.analyzer)
+        mode = result.onsetMode
+        density = result.onsetDensity
+    }
+
+    var label: String {
+        guard analyzed else { return "not analyzed" }
+        guard recorded else { return "Butter (before onset settings)" }
+        var parts = [engine.shortLabel]
+        if engine == .butter, let mode, mode == AnalysisSettings.OnsetMode.leveled.rawValue { parts.append("Leveled") }
+        if let density { parts.append(density.capitalized) }
+        return parts.joined(separator: " · ")
+    }
+
+    func differs(engine current: AnalysisSettings.Engine, mode currentMode: String, density currentDensity: String) -> Bool {
+        guard analyzed else { return false }
+        guard recorded else { return true }
+        if engine != current { return true }
+        if let density, density != currentDensity { return true }
+        if current == .butter, let mode, mode != currentMode { return true }
+        return false
+    }
+}
+
+/// Onset engine, scan mode and density beside the waveform they affect, with Re-scan and an
+/// unsaved Lite preview (Keep / Revert) so tuning doesn't mean reopening the Analyze menu.
+private struct OnsetTuningBar: View {
+    @Binding var engineRaw: String
+    @Binding var onsetModeRaw: String
+    @Binding var onsetDensityRaw: String
+    let provenance: OnsetProvenance
+    let isAnalyzed: Bool
+    let hasEditedOnsets: Bool
+    let previewCount: Int?
+    let previewLoading: Bool
+    let rescanPending: Bool
+    var onRescan: () -> Void
+    var onRevertPreview: () -> Void
+
+    private var engine: AnalysisSettings.Engine { AnalysisSettings.Engine(rawValue: engineRaw) ?? .butter }
+
+    var body: some View {
+        FlowLayout(spacing: 8, rowSpacing: 6) {
+            Text("Tune")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.tertiary)
+                .help("Used by every Analyze and Re-analyze action. Try settings here before analyzing a library.")
+                .toolbarCluster()
+
+            Picker("Engine", selection: $engineRaw) {
+                ForEach(AnalysisSettings.Engine.allCases) { Text($0.shortLabel).tag($0.rawValue) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .fixedSize()
+            .help("Butter: full analysis. Lite: instant, no Python, fewer features. Lite+Butter: Lite's onsets with Butter's full analysis.")
+            .toolbarCluster()
+
+            Picker("Scan", selection: $onsetModeRaw) {
+                ForEach(AnalysisSettings.OnsetMode.allCases) { mode in
+                    Text(mode == .standard ? "Standard" : "Leveled").tag(mode.rawValue)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(engine != .butter)
+            .help("Leveled also catches gentle attacks such as pads and swells. Butter engine only.")
+            .toolbarCluster()
+
+            Picker("Density", selection: $onsetDensityRaw) {
+                ForEach(AnalysisSettings.OnsetDensity.allCases) { Text($0.label).tag($0.rawValue) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .fixedSize()
+            .help("Fewer (Relax) to more (Busy) onsets. [ / ] also steps density. Keep saves.")
+            .toolbarCluster()
+
+            actions.toolbarCluster()
+            provenanceLabel.toolbarCluster()
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    @ViewBuilder
+    private var actions: some View {
+        HStack(spacing: 8) {
+            if previewLoading {
+                ProgressView().controlSize(.small)
+                Text("Previewing…").font(.caption2).foregroundStyle(.secondary)
+            } else if let count = previewCount {
+                Text("Preview: \(count) onsets")
+                    .font(.caption2)
+                    .foregroundStyle(.tint)
+                Button("Keep") { onRescan() }
+                    .controlSize(.small)
+                    .help("Re-analyze this file with these settings and save the result")
+                Button("Revert") { onRevertPreview() }
+                    .controlSize(.small)
+            } else if rescanPending {
+                ProgressView().controlSize(.small)
+                Text("Scanning…").font(.caption2).foregroundStyle(.secondary)
+            } else {
+                Button("Re-analyze File") { onRescan() }
+                    .controlSize(.small)
+                    .help(hasEditedOnsets && AnalysisSettings.reanalyzeReplacesEditedOnsets
+                          ? "Re-analyze this file with these settings (replaces edited onsets)"
+                          : "Re-analyze this file with these settings")
+            }
+        }
+    }
+
+    private var provenanceLabel: some View {
+        let differs = provenance.differs(engine: engine, mode: onsetModeRaw, density: onsetDensityRaw)
+        return HStack(spacing: 4) {
+            Text("Current: \(provenance.label)")
+                .foregroundStyle(.secondary)
+            if hasEditedOnsets {
+                Text("· edited").foregroundStyle(.orange)
+            }
+            if differs && isAnalyzed {
+                Text("· settings differ").foregroundStyle(.orange)
+            }
+        }
+        .font(.caption2)
+    }
+}
+
 private struct ClassificationBar: View {
     @Binding var classifyMode: Bool
+    @Binding var showOnsetTuner: Bool
     @Binding var bpmOverrideText: String
     @Binding var keyOverrideText: String
     let hasLoop: Bool
@@ -682,23 +1032,48 @@ private struct ClassificationBar: View {
     var onClearLoop: () -> Void
     var onApplyScalars: () -> Void
 
+    @State private var confirmClearEdits = false
+
     var body: some View {
-        FlowLayout(spacing: 10, rowSpacing: 8) {
-            Toggle("Classify", isOn: $classifyMode)
-                .toggleStyle(.button)
-                .help("Drag onsets and loop braces. Drag empty waveform to draw a loop. Option-click an onset to delete. Double-click to add an onset. ⌘Z/⇧⌘Z undo/redo onsets, loop, BPM, and key while Classify is on.")
-                .toolbarCluster()
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text("Edit")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.tertiary)
+                .frame(width: 44, alignment: .leading)
 
-            onsetControls.toolbarCluster()
-            loopControls.toolbarCluster()
-            scalarControls.toolbarCluster()
+            FlowLayout(spacing: 10, rowSpacing: 8) {
+                Toggle("Classify", isOn: $classifyMode)
+                    .toggleStyle(.button)
+                    .help("Drag onsets and loop braces. Drag empty waveform to draw a loop. Option-click an onset to delete. Double-click to add an onset. ⌘Z/⇧⌘Z undo/redo onsets, loop, BPM, and key while Classify is on.")
+                    .toolbarCluster()
 
-            Text("\(onsetCount) onsets")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+                onsetControls.toolbarCluster()
+                loopControls.toolbarCluster()
+                scalarControls.toolbarCluster()
+
+                HStack(spacing: 6) {
+                    Text("\(onsetCount) onsets")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Toggle("Tune", isOn: $showOnsetTuner)
+                        .toggleStyle(.button)
+                        .controlSize(.small)
+                        .help("Try analysis settings (engine, scan, density) on this file and preview the onsets before analyzing a library")
+                }
                 .toolbarCluster()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .confirmationDialog(
+            "Clear classification edits?",
+            isPresented: $confirmClearEdits,
+            titleVisibility: .visible
+        ) {
+            Button("Clear Edits File", role: .destructive) { onClearEditsFile() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Deletes _edits.yaml for this sample and reloads onsets from analysis. This cannot be undone.")
+        }
     }
 
     private var onsetControls: some View {
@@ -710,7 +1085,7 @@ private struct ClassificationBar: View {
                 .disabled(onsetCount == 0)
             Button("Reset Onsets") { onResetOnsets() }
                 .controlSize(.small)
-            Button("Clear Edits File") { onClearEditsFile() }
+            Button("Clear Edits…") { confirmClearEdits = true }
                 .controlSize(.small)
                 .help("Delete _edits.yaml and reload onsets from analysis")
         }
@@ -731,17 +1106,21 @@ private struct ClassificationBar: View {
         HStack(spacing: 8) {
             HStack(spacing: 4) {
                 Text("BPM").font(.caption).foregroundStyle(.secondary)
-                TextField("—", text: $bpmOverrideText)
-                    .frame(width: 48)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit { onApplyScalars() }
+                SingleClickTextField(text: $bpmOverrideText, placeholder: "—", commitsOnBlur: true) {
+                    onApplyScalars()
+                }
+                .frame(width: 48)
+                .textFieldStyle(.roundedBorder)
+                .help("Target BPM — Enter saves override and sets playback speed. Escape cancels. Linked FX also moves pitch.")
             }
             HStack(spacing: 4) {
                 Text("Key").font(.caption).foregroundStyle(.secondary)
-                TextField("—", text: $keyOverrideText)
-                    .frame(width: 52)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit { onApplyScalars() }
+                SingleClickTextField(text: $keyOverrideText, placeholder: "—", commitsOnBlur: true) {
+                    onApplyScalars()
+                }
+                .frame(width: 52)
+                .textFieldStyle(.roundedBorder)
+                .help("Target key (e.g. Am, F#) — Enter saves override and sets pitch. Escape cancels. Linked FX also moves speed.")
             }
         }
     }
@@ -755,7 +1134,50 @@ private struct DetailPaneHeader: View {
     let onsetCount: Int
     let bpmOverride: Double?
     let keyOverride: String?
+    var playbackRate: Double = 1
+    var playbackPitch: Double = 1
     let statusMessage: String
+
+    private var nativeBpm: Double? { sample.bpm }
+    private var displayBpm: Double? { bpmOverride ?? nativeBpm }
+    private var nativeKey: String? { sample.nativeKey }
+    private var displayKey: String? {
+        let override = keyOverride?.trimmingCharacters(in: .whitespaces)
+        if let override, !override.isEmpty { return override }
+        return nativeKey
+    }
+
+    private var rateActive: Bool { abs(playbackRate - 1) > 0.001 }
+    private var pitchActive: Bool { abs(playbackPitch - 1) > 0.001 }
+
+    private var bpmLabel: String? {
+        guard let native = nativeBpm else {
+            return displayBpm.map { String(format: "%.1f", $0) }
+        }
+        if rateActive {
+            let effective = MusicalTranspose.effectiveBpm(native: native, rate: playbackRate)
+            return String(format: "%.1f → %.1f", native, effective)
+        }
+        if let override = bpmOverride, abs(override - native) > 0.05 {
+            return String(format: "%.1f → %.1f", native, override)
+        }
+        return String(format: "%.1f", native)
+    }
+
+    private var keyLabel: String? {
+        guard let native = nativeKey else { return displayKey }
+        if pitchActive, let shifted = MusicalTranspose.transposeKey(
+            native,
+            semitones: MusicalTranspose.semitones(fromPitchRatio: playbackPitch)
+        ) {
+            if shifted != native { return "\(native) → \(shifted)" }
+        }
+        if let override = keyOverride?.trimmingCharacters(in: .whitespaces),
+           !override.isEmpty, override != native {
+            return "\(native) → \(override)"
+        }
+        return native
+    }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -771,10 +1193,10 @@ private struct DetailPaneHeader: View {
             if let d = sample.duration {
                 metric("Duration", String(format: "%.2fs", d))
             }
-            if let bpm = bpmOverride ?? sample.bpm {
-                metric("BPM", String(format: "%.1f", bpm))
+            if let bpm = bpmLabel {
+                metric("BPM", bpm)
             }
-            if let key = keyOverride, !key.isEmpty {
+            if let key = keyLabel {
                 metric("Key", key)
             }
             if let lufs = sample.loudnessLUFS {
@@ -804,6 +1226,7 @@ private struct DetailPaneWaveform: View {
     let mode: WaveformMode
     let theme: ResolvedWaveformTheme
     let renderModel: WaveformRenderModel
+    var ribbonTint: GlassTintSource = .pitch
     let classifyMode: Bool
     @Binding var editableOnsets: [Double]
     @Binding var loopRange: ClosedRange<Double>?
@@ -815,6 +1238,7 @@ private struct DetailPaneWaveform: View {
     var onWillChangeLoop: (() -> Void)?
     var onSelectionDragBegan: (() -> Void)?
     var onPlaybackRegionChanged: ((ClosedRange<Double>?) -> Void)?
+    var previewOnsets: [Double]?
 
     var body: some View {
         let active = player.loadedPath == sample.path
@@ -842,7 +1266,10 @@ private struct DetailPaneWaveform: View {
             onWillChangeOnsets: onWillChangeOnsets,
             onWillChangeLoop: onWillChangeLoop,
             onSelectionDragBegan: onSelectionDragBegan,
-            onPlaybackRegionChanged: onPlaybackRegionChanged
+            onPlaybackRegionChanged: onPlaybackRegionChanged,
+            playbackVelocity: Double(player.playbackRate) * (player.isReversed ? -1 : 1),
+            previewOnsets: previewOnsets,
+            ribbonTint: ribbonTint
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -869,18 +1296,37 @@ private struct DetailPaneControls: View {
         return sample.duration ?? 0
     }
 
+    private var hasSelection: Bool {
+        guard let selection else { return false }
+        return selection.upperBound > selection.lowerBound
+    }
+
+    private var canSlice: Bool { sliceOnsets.count >= 2 }
+
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             playbackScrubber
-            FlowLayout(spacing: 10, rowSpacing: 8) {
-                transportControls.toolbarCluster()
-                playbackFXControls.toolbarCluster()
-                trimControls.toolbarCluster()
-                sliceControls.toolbarCluster()
-                normalizeControls.toolbarCluster()
-                revealInFinderButton.toolbarCluster()
+            controlRow(label: "Play") {
+                FlowLayout(spacing: 10, rowSpacing: 8) {
+                    transportControls.toolbarCluster()
+                    playbackRateControls.toolbarCluster()
+                }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            controlRow(label: "Process") {
+                FlowLayout(spacing: 10, rowSpacing: 8) {
+                    if hasSelection {
+                        trimControls.toolbarCluster()
+                    }
+                    if canSlice {
+                        sliceControls.toolbarCluster()
+                    }
+                    normalizeControls.toolbarCluster()
+                    if playbackFX.isActive {
+                        processFXButton.toolbarCluster()
+                    }
+                    revealInFinderButton.toolbarCluster()
+                }
+            }
         }
         .alert("Edit failed", isPresented: .init(
             get: { errorMessage != nil },
@@ -889,6 +1335,17 @@ private struct DetailPaneControls: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(errorMessage ?? "")
+        }
+    }
+
+    private func controlRow<Content: View>(label: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(label)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.tertiary)
+                .frame(width: 44, alignment: .leading)
+            content()
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -902,18 +1359,21 @@ private struct DetailPaneControls: View {
                     .frame(width: 18)
             }
             .help("Play/pause (Space)")
+            .accessibilityLabel(player.isPlaying && player.loadedPath == sample.path ? "Pause" : "Play")
 
             Toggle(isOn: $player.isReversed) {
                 Image(systemName: "backward.fill")
             }
             .toggleStyle(.button)
             .help("Reverse playback direction")
+            .accessibilityLabel("Reverse playback")
 
             Toggle(isOn: $player.isLooping) {
                 Image(systemName: "repeat")
             }
             .toggleStyle(.button)
             .help("Loop playback (green loop braces, or selection if no loop braces)")
+            .accessibilityLabel("Loop playback")
 
             Toggle(isOn: $player.isRecursiveLooping) {
                 Image(systemName: "arrow.left.arrow.right")
@@ -922,6 +1382,7 @@ private struct DetailPaneControls: View {
             .disabled(!player.isLooping)
             .opacity(player.isLooping ? 1 : 0.4)
             .help("Recursive loop: bounce back and forth gaplessly at each loop boundary (requires Loop)")
+            .accessibilityLabel("Recursive loop")
 
             Toggle(isOn: Binding(
                 get: { !resumeFromStopPosition },
@@ -931,6 +1392,7 @@ private struct DetailPaneControls: View {
             }
             .toggleStyle(.button)
             .help("On: resume from the playback start position (or last cursor position). Off: resume from the stopped position. Playback always returns to the file start when it reaches the end.")
+            .accessibilityLabel(resumeFromStopPosition ? "Resume from start position" : "Resume from stop position")
             .onAppear { player.resumeFromStopPosition = resumeFromStopPosition }
             .onChange(of: resumeFromStopPosition) { _, value in
                 player.resumeFromStopPosition = value
@@ -938,7 +1400,7 @@ private struct DetailPaneControls: View {
         }
     }
 
-    private var playbackFXControls: some View {
+    private var playbackRateControls: some View {
         HStack(spacing: 14) {
             playbackSpeedControl
             Button {
@@ -953,19 +1415,22 @@ private struct DetailPaneControls: View {
             }
             .buttonStyle(.borderless)
             .help("Link speed and pitch for matched tape-style adjustments.")
+            .accessibilityLabel(playbackFXLocked ? "Unlink speed and pitch" : "Link speed and pitch")
             playbackPitchControl
-            Button("Process FX") {
-                runEdit { _ in
-                    try AudioEditor.applyPlaybackFX(
-                        url: sample.url,
-                        rate: player.playbackRate,
-                        pitch: player.playbackPitch
-                    )
-                }
-            }
-            .disabled(!playbackFX.isActive)
-            .help("Bake current speed and pitch into a new WAV (e.g. sample_fx_s1.5_p2.wav).")
         }
+    }
+
+    private var processFXButton: some View {
+        Button("Process FX") {
+            runEdit { _ in
+                try AudioEditor.applyPlaybackFX(
+                    url: sample.url,
+                    rate: player.playbackRate,
+                    pitch: player.playbackPitch
+                )
+            }
+        }
+        .help("Bake current speed and pitch into a new WAV (e.g. sample_fx_s1.5_p2.wav).")
     }
 
     private var trimControls: some View {
@@ -979,7 +1444,6 @@ private struct DetailPaneControls: View {
                     playbackFX: playbackFX
                 ) }
             }
-            .disabled(selection == nil)
 
             HStack(spacing: 4) {
                 Text("Fade").font(.caption).foregroundStyle(.secondary)
@@ -995,7 +1459,6 @@ private struct DetailPaneControls: View {
         Button("Slice at Onsets") {
             runEdit { _ in try AudioEditor.slice(url: sample.url, onsets: sliceOnsets) }
         }
-        .disabled(sliceOnsets.count < 2)
     }
 
     private var normalizeControls: some View {
@@ -1023,6 +1486,7 @@ private struct DetailPaneControls: View {
             Image(systemName: "magnifyingglass.circle")
         }
         .help("Reveal in Finder")
+        .accessibilityLabel("Reveal in Finder")
     }
 
     private var playbackFX: AudioEditor.PlaybackFX {
@@ -1035,13 +1499,11 @@ private struct DetailPaneControls: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             PlaybackSpeedSlider(rate: linkedSpeedBinding)
-            .frame(width: 88)
-            Text(formatPlaybackRate(player.playbackRate))
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .frame(width: 34, alignment: .leading)
+                .frame(width: 88)
+            PlaybackRateField(rate: linkedSpeedBinding)
+                .frame(width: 44)
         }
-        .help("Playback speed / time stretch (0.25×–4×, pitch preserved). Option-click the handle to reset to 1×. Applied to Process FX, Trim, and Normalize when not 1×.")
+        .help("Playback speed / time stretch (0.25×–4×, pitch preserved). Type 1.5, 1.5×, or 150%. Option-click the slider handle to reset to 1×.")
     }
 
     private var playbackPitchControl: some View {
@@ -1050,13 +1512,11 @@ private struct DetailPaneControls: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             PlaybackSpeedSlider(rate: linkedPitchBinding)
-            .frame(width: 88)
-            Text(formatPlaybackRate(player.playbackPitch))
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .frame(width: 34, alignment: .leading)
+                .frame(width: 88)
+            PlaybackRateField(rate: linkedPitchBinding)
+                .frame(width: 44)
         }
-        .help("Pitch shift (0.25×–4×). Option-click the handle to reset to 1×. Applied to Process FX, Trim, and Normalize when not 1×.")
+        .help("Pitch shift (0.25×–4×). Type 1.5, 1.5×, or 150%. Option-click the slider handle to reset to 1×.")
     }
 
     private var linkedSpeedBinding: Binding<Double> {
@@ -1083,14 +1543,6 @@ private struct DetailPaneControls: View {
                 }
             }
         )
-    }
-
-    private func formatPlaybackRate(_ rate: Float) -> String {
-        let rounded = (Double(rate) * 100).rounded() / 100
-        if rounded == rounded.rounded() {
-            return String(format: "%.0f×", rounded)
-        }
-        return String(format: "%.2g×", rounded)
     }
 
     private var playbackScrubber: some View {

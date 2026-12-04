@@ -44,6 +44,22 @@ struct ButterClassifierApp: App {
         .modelContainer(container)
         .commands {
             InspectorCommands()
+            CommandMenu("Analyze") {
+                Button("Analyze Selected") {
+                    NotificationCenter.default.post(name: .butterAnalyzeSelected, object: nil)
+                }
+                .keyboardShortcut("r", modifiers: .command)
+
+                Button("Re-analyze Selected") {
+                    NotificationCenter.default.post(name: .butterReanalyzeSelected, object: nil)
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+            }
+        }
+
+        Settings {
+            SettingsView()
+                .environmentObject(analyzerRunner)
         }
     }
 }
@@ -63,4 +79,11 @@ private func seedFoldersFromCommandLine(container: ModelContainer) {
         }
     }
     try? context.save()
+}
+
+extension Notification.Name {
+    static let butterAnalyzeSelected = Notification.Name("butterAnalyzeSelected")
+    static let butterReanalyzeSelected = Notification.Name("butterReanalyzeSelected")
+    /// `object` is an Int step (−1 softer, +1 busier).
+    static let butterDensityStep = Notification.Name("butterDensityStep")
 }

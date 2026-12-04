@@ -216,6 +216,8 @@ struct SampleTagsEditor: View {
                         .background(Color.accentColor.opacity(0.12), in: Capsule())
                     }
                 }
+                // Takes the free width even with no chips, so the controls stay on the right.
+                .frame(maxWidth: .infinity, alignment: .leading)
                 TextField(bulkTagging ? "snare, top…" : "add tags…", text: $newTagText)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: bulkTagging ? 140 : 130)

@@ -24,6 +24,12 @@ struct WaveformView: View {
     var onSelectionDragBegan: (() -> Void)?
     /// Called immediately when the committed waveform selection changes (before seek).
     var onPlaybackRegionChanged: ((ClosedRange<Double>?) -> Void)?
+    /// Seconds of file per second of playback; negative when playing in reverse.
+    var playbackVelocity: Double = 1
+    /// Unsaved onsets from the tuning bar; drawn dashed, and the onset flash follows them.
+    var previewOnsets: [Double]?
+    /// Pitch vs Timbre tint for Ribbon (Glass/Timbre modes pick their own series).
+    var ribbonTint: GlassTintSource = .pitch
 
     @State private var dragStart: Double?
     /// In-progress marquee — committed to `selection` only when the drag ends.
@@ -41,8 +47,18 @@ struct WaveformView: View {
     @State private var selectionAdjustEdge: SelectionEdge?
     @State private var previousDisplayedTime: Double = 0
     @State private var latchedPlayheadOnsetIndex: Int?
-    @State private var flashingOnsetIndex: Int?
-    @State private var onsetFlashUntil: Date = .distantPast
+    /// When `currentTime` last changed; the onset flash extrapolates from it between the
+    /// player's 20 Hz updates so the flash lands on the frame the onset is heard.
+    @State private var timeSampledAt = Date()
+    private let onsetFlashDuration = 0.18
+
+    /// White on dark backgrounds, near-black on light ones: the flash must out-contrast the
+    /// wave, the onset markers and the playhead it sits on.
+    private var flashCoreColor: Color {
+        let bg = NSColor(theme.background).usingColorSpace(.sRGB)
+        let luminance = bg.map { 0.2126 * $0.redComponent + 0.7152 * $0.greenComponent + 0.0722 * $0.blueComponent } ?? 0
+        return luminance > 0.5 ? Color(white: 0.05) : .white
+    }
 
     private let onsetSnapEpsilon = 0.015
     private let onsetLatchRelease = 0.05
@@ -147,6 +163,7 @@ struct WaveformView: View {
             .animation(nil, value: scrollFraction)
             .onChange(of: currentTime) { _, newTime in
                 guard isActiveSample else { return }
+                if isPlaying { timeSampledAt = Date() }
                 if classifyMode, !isOnsetEditLocked {
                     updatePlayheadOnsetHighlight(from: previousDisplayedTime, to: newTime)
                 }
@@ -235,10 +252,6 @@ struct WaveformView: View {
     }
 
     private func updatePlayheadOnsetHighlight(from oldTime: Double, to newTime: Double) {
-        if flashingOnsetIndex != nil, Date() >= onsetFlashUntil {
-            flashingOnsetIndex = nil
-        }
-
         guard abs(oldTime - newTime) > 0.0001 else { return }
 
         if isPlaying {
@@ -247,8 +260,6 @@ struct WaveformView: View {
                 let crossedBackward = oldTime > onset + 0.001 && newTime <= onset + 0.001
                 if crossedForward || crossedBackward {
                     if latchedPlayheadOnsetIndex != index { latchedPlayheadOnsetIndex = index }
-                    if flashingOnsetIndex != index { flashingOnsetIndex = index }
-                    onsetFlashUntil = Date().addingTimeInterval(0.2)
                     return
                 }
             }
@@ -262,8 +273,21 @@ struct WaveformView: View {
         } else {
             let nearest = nearestOnsetIndex(atTime: newTime, maxDistance: onsetSnapEpsilon)
             if latchedPlayheadOnsetIndex != nearest { latchedPlayheadOnsetIndex = nearest }
-            if flashingOnsetIndex != nil { flashingOnsetIndex = nil }
         }
+    }
+
+    /// The onset just played at time `t` and how bright its flash is (1 → 0 over
+    /// `onsetFlashDuration`), so onsets that don't line up with the audio are visible.
+    /// Derived from the playhead time alone, so it can't stall or stack up.
+    private func onsetFlash(at t: Double) -> (onset: Double, strength: Double)? {
+        let onsets = previewOnsets ?? displayOnsets
+        let played = playbackVelocity >= 0
+            ? onsets.filter { $0 <= t }.max()
+            : onsets.filter { $0 >= t }.min()
+        guard let onset = played else { return nil }
+        let age = abs(t - onset) / max(0.25, abs(playbackVelocity))
+        guard age < onsetFlashDuration else { return nil }
+        return (onset, 1 - age / onsetFlashDuration)
     }
 
     private func revealVisibleContent(viewport: WaveformViewport, duration: Double) {
@@ -384,6 +408,7 @@ struct WaveformView: View {
                 mode: effectiveMode,
                 theme: theme,
                 model: model,
+                ribbonTint: ribbonTint,
                 viewportW: viewport.viewportW,
                 height: height,
                 visibleStart: viewport.visibleStart,
@@ -434,11 +459,24 @@ struct WaveformView: View {
                             index: index,
                             x: viewport.viewportX(for: onset),
                             height: height,
-                            playheadOnsetIndex: playheadOnset,
-                            flashingOnsetIndex: flashingOnsetIndex
+                            playheadOnsetIndex: playheadOnset
                         )
                     }
                 }
+            }
+
+            if let preview = previewOnsets, duration > 0.0001 {
+                let color = theme.selectionEdge
+                Canvas { ctx, size in
+                    for onset in preview where onset >= viewport.visibleStart && onset <= viewport.visibleEnd {
+                        let x = viewport.viewportX(for: onset)
+                        var path = Path()
+                        path.move(to: CGPoint(x: x, y: 0))
+                        path.addLine(to: CGPoint(x: x, y: size.height))
+                        ctx.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+                    }
+                }
+                .allowsHitTesting(false)
             }
 
             if duration > 0.0001 {
@@ -447,8 +485,22 @@ struct WaveformView: View {
                     x: viewport.viewportX(for: displayedTime),
                     height: height,
                     onOnset: playheadOnset != nil,
-                    color: playheadOnset != nil ? theme.playheadOnOnset : theme.playhead
+                    color: theme.playhead
                 )
+            }
+
+            // Above the playhead: at flash time the playhead sits on the onset and would hide it.
+            if isPlaying, duration > 0.0001 {
+                TimelineView(.animation) { timeline in
+                    let elapsed = min(0.1, max(0, timeline.date.timeIntervalSince(timeSampledAt)))
+                    let t = displayedTime + playbackVelocity * elapsed
+                    if let flash = onsetFlash(at: t) {
+                        OnsetFlash(core: flashCoreColor, wash: theme.onsetActiveGlow, height: height)
+                            .opacity(flash.strength)
+                            .position(x: viewport.viewportX(for: flash.onset), y: height / 2)
+                    }
+                }
+                .allowsHitTesting(false)
             }
         }
         .contentShape(Rectangle())
@@ -539,7 +591,11 @@ struct WaveformView: View {
                                 onWillChangeOnsets?()
                                 addOnset(at: t)
                                 selectedOnsetIndex = nearestOnsetIndex(at: value.location.x, viewport: viewport)
-                            } else if let idx = hitIndex {
+                            } else if let idx = nearestOnsetIndex(
+                                at: value.location.x,
+                                viewport: viewport,
+                                threshold: onsetTapSelectThreshold
+                            ) {
                                 selectedOnsetIndex = idx
                                 onSeek(editableOnsets[idx])
                             } else {
@@ -558,9 +614,9 @@ struct WaveformView: View {
                                 || (abs(value.translation.width) <= 2 && abs(value.translation.height) <= 2) {
                         setSelection(nil)
                         dragSelection = nil
-                        onSeek(t)
                         dragStart = nil
                         isDraggingSelection = false
+                        onSeek(t)
                     } else {
                         setSelection(dragSelection)
                         dragSelection = nil
@@ -625,8 +681,17 @@ struct WaveformView: View {
         max(5, min(8, viewportW * 0.012))
     }
 
-    private func nearestOnsetIndex(at viewportX: CGFloat, viewport: WaveformViewport) -> Int? {
-        let threshold = onsetHitThreshold(viewportW: viewport.viewportW)
+    /// A click this close to a marker selects it and snaps the cursor onto it. Kept tighter than
+    /// the drag-grab zone: a wide snap zone put the cursor on existing onsets, so Add Onset
+    /// at the cursor silently did nothing.
+    private let onsetTapSelectThreshold: CGFloat = 4
+
+    private func nearestOnsetIndex(
+        at viewportX: CGFloat,
+        viewport: WaveformViewport,
+        threshold explicitThreshold: CGFloat? = nil
+    ) -> Int? {
+        let threshold = explicitThreshold ?? onsetHitThreshold(viewportW: viewport.viewportW)
         var best: (idx: Int, dist: CGFloat)?
         for (index, onset) in displayOnsets.enumerated() {
             let ox = viewport.viewportX(for: onset)
@@ -662,16 +727,13 @@ struct WaveformView: View {
         index: Int,
         x: CGFloat,
         height: CGFloat,
-        playheadOnsetIndex: Int?,
-        flashingOnsetIndex: Int?
+        playheadOnsetIndex: Int?
     ) -> some View {
         let isActive = activeOnsetIndex == index
         let playheadHere = playheadOnsetIndex == index
-        let flashing = flashingOnsetIndex == index && Date() < onsetFlashUntil
         return Rectangle()
             .fill(playheadHere ? theme.onsetPlayhead : (isActive ? theme.onsetActive : theme.onset))
             .frame(width: playheadHere ? 4 : (isActive ? 5 : 3), height: height)
-            .opacity(flashing ? 0.45 : 1)
             .position(x: x, y: height / 2)
     }
 
@@ -708,6 +770,31 @@ struct WaveformView: View {
                         releaseOnsetEditLock()
                     }
             )
+    }
+}
+
+/// Onset flash: soft wash, high-contrast core, and caps at the top and bottom edges where the
+/// waveform is quiet, so it reads even when the playhead and onset markers overlap it.
+private struct OnsetFlash: View {
+    let core: Color
+    let wash: Color
+    let height: CGFloat
+
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(wash.opacity(0.35))
+                .frame(width: 24, height: height)
+            Rectangle()
+                .fill(core)
+                .frame(width: 3, height: height)
+            VStack(spacing: 0) {
+                Rectangle().fill(core).frame(width: 16, height: 6)
+                Spacer(minLength: 0)
+                Rectangle().fill(core).frame(width: 16, height: 6)
+            }
+            .frame(height: height)
+        }
     }
 }
 

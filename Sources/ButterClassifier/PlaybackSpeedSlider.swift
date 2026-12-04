@@ -1,6 +1,37 @@
 import AppKit
 import SwiftUI
 
+/// Editable rate label (`1.5`, `1.5×`, `150%`) clamped to 0.25×–4×.
+struct PlaybackRateField: View {
+    @Binding var rate: Double
+    @State private var text = ""
+
+    var body: some View {
+        SingleClickTextField(text: $text, placeholder: "1×", commitsOnBlur: true) {
+            commitFromText()
+        }
+        .textFieldStyle(.roundedBorder)
+        .font(.caption.monospacedDigit())
+        .multilineTextAlignment(.trailing)
+        .onAppear { text = MusicalTranspose.formatRate(rate) }
+        .onChange(of: rate) { _, newValue in
+            // Safe while typing: rate only changes on commit or from the slider.
+            text = MusicalTranspose.formatRate(newValue)
+        }
+        .help("Enter 1.5, 1.5×, or 150%. Enter accepts; Escape cancels.")
+        .accessibilityLabel("Playback rate")
+    }
+
+    private func commitFromText() {
+        if let parsed = MusicalTranspose.parseRate(text) {
+            rate = parsed
+            text = MusicalTranspose.formatRate(parsed)
+        } else {
+            text = MusicalTranspose.formatRate(rate)
+        }
+    }
+}
+
 /// Playback speed slider (0.25×–4×) centered at 1×, with Option-click on the handle to reset.
 struct PlaybackSpeedSlider: View {
     @Binding var rate: Double

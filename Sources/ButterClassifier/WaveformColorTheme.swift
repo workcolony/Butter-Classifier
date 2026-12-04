@@ -51,7 +51,6 @@ struct ResolvedWaveformTheme: Equatable {
     var loopFill: Color
     var loopEdge: Color
     var playhead: Color
-    var playheadOnOnset: Color
     var onset: Color
     var onsetActive: Color
     var onsetPlayhead: Color
@@ -130,7 +129,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(0.42, 0.86, 0.48, opacity: 0.14),
             loopEdge: .rgb(0.42, 0.86, 0.48, opacity: 0.88),
             playhead: .rgb(0.42, 0.86, 0.48),
-            playheadOnOnset: .rgb(0.98, 0.78, 0.18),
             onset: .rgb(0.98, 0.78, 0.18, opacity: 0.72),
             onsetActive: .rgb(0.98, 0.78, 0.18, opacity: 0.95),
             onsetPlayhead: .rgb(0.98, 0.78, 0.18),
@@ -167,7 +165,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(0.55, 0.90, 0.52, opacity: 0.12),
             loopEdge: .rgb(0.55, 0.90, 0.52, opacity: 0.85),
             playhead: .rgb(0.96, 0.68, 0.24),
-            playheadOnOnset: .rgb(0.98, 0.42, 0.22),
             onset: .rgb(0.96, 0.68, 0.24, opacity: 0.7),
             onsetActive: .rgb(0.98, 0.42, 0.22, opacity: 0.95),
             onsetPlayhead: .rgb(0.98, 0.42, 0.22),
@@ -203,7 +200,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(0.20, 0.98, 0.20, opacity: 0.10),
             loopEdge: .rgb(0.20, 0.98, 0.20, opacity: 0.8),
             playhead: .rgb(0.95, 0.95, 0.95),
-            playheadOnOnset: .rgb(0.20, 0.98, 0.20),
             onset: .rgb(0.95, 0.95, 0.95, opacity: 0.55),
             onsetActive: .rgb(0.20, 0.98, 0.20, opacity: 0.95),
             onsetPlayhead: .rgb(0.20, 0.98, 0.20),
@@ -239,7 +235,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(0.66, 0.78, 0.98, opacity: 0.14),
             loopEdge: .rgb(0.66, 0.78, 0.98, opacity: 0.85),
             playhead: .rgb(0.98, 0.98, 0.98),
-            playheadOnOnset: .rgb(0.99, 0.59, 0.13),
             onset: .rgb(0.98, 0.98, 0.98, opacity: 0.55),
             onsetActive: .rgb(0.99, 0.59, 0.13, opacity: 0.95),
             onsetPlayhead: .rgb(0.99, 0.59, 0.13),
@@ -275,7 +270,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(0.31, 0.82, 0.77, opacity: 0.12),
             loopEdge: .rgb(0.31, 0.82, 0.77, opacity: 0.85),
             playhead: .rgb(0.95, 0.45, 0.55),
-            playheadOnOnset: .rgb(0.31, 0.82, 0.77),
             onset: .rgb(0.95, 0.45, 0.55, opacity: 0.65),
             onsetActive: .rgb(0.31, 0.82, 0.77, opacity: 0.95),
             onsetPlayhead: .rgb(0.31, 0.82, 0.77),
@@ -311,7 +305,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(0.52, 0.60, 0.0, opacity: 0.12),
             loopEdge: .rgb(0.71, 0.54, 0.0, opacity: 0.85),
             playhead: .rgb(0.86, 0.20, 0.18),
-            playheadOnOnset: .rgb(0.71, 0.54, 0.0),
             onset: .rgb(0.83, 0.32, 0.0, opacity: 0.65),
             onsetActive: .rgb(0.71, 0.54, 0.0, opacity: 0.95),
             onsetPlayhead: .rgb(0.71, 0.54, 0.0),
@@ -347,7 +340,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(0.18, 0.52, 0.42, opacity: 0.12),
             loopEdge: .rgb(0.18, 0.52, 0.42, opacity: 0.80),
             playhead: .rgb(0.82, 0.24, 0.18),
-            playheadOnOnset: .rgb(0.18, 0.52, 0.42),
             onset: .rgb(0.82, 0.24, 0.18, opacity: 0.55),
             onsetActive: .rgb(0.18, 0.52, 0.42, opacity: 0.92),
             onsetPlayhead: .rgb(0.18, 0.52, 0.42),
@@ -384,7 +376,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(0.98, 0.82, 0.28, opacity: 0.12),
             loopEdge: .rgb(0.98, 0.82, 0.28, opacity: 0.88),
             playhead: .rgb(1.00, 0.95, 0.78),
-            playheadOnOnset: .rgb(0.98, 0.48, 0.18),
             onset: .rgb(0.98, 0.48, 0.18, opacity: 0.68),
             onsetActive: .rgb(0.98, 0.48, 0.18, opacity: 0.95),
             onsetPlayhead: .rgb(0.98, 0.48, 0.18),
@@ -421,7 +412,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(0.22, 0.98, 0.92, opacity: 0.12),
             loopEdge: .rgb(0.22, 0.98, 0.92, opacity: 0.88),
             playhead: .rgb(1.00, 0.28, 0.68),
-            playheadOnOnset: .rgb(0.22, 0.98, 0.92),
             onset: .rgb(1.00, 0.28, 0.68, opacity: 0.70),
             onsetActive: .rgb(0.22, 0.98, 0.92, opacity: 0.95),
             onsetPlayhead: .rgb(0.22, 0.98, 0.92),
@@ -458,7 +448,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(0.92, 0.28, 0.82, opacity: 0.14),
             loopEdge: .rgb(0.92, 0.28, 0.82, opacity: 0.88),
             playhead: .rgb(1.00, 0.62, 0.22),
-            playheadOnOnset: .rgb(0.42, 0.92, 1.00),
             onset: .rgb(1.00, 0.62, 0.22, opacity: 0.68),
             onsetActive: .rgb(0.42, 0.92, 1.00, opacity: 0.95),
             onsetPlayhead: .rgb(0.42, 0.92, 1.00),
@@ -495,7 +484,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(1.00, 0.72, 0.18, opacity: 0.14),
             loopEdge: .rgb(1.00, 0.72, 0.18, opacity: 0.88),
             playhead: .rgb(1.00, 0.92, 0.55),
-            playheadOnOnset: .rgb(1.00, 0.28, 0.08),
             onset: .rgb(1.00, 0.72, 0.18, opacity: 0.70),
             onsetActive: .rgb(1.00, 0.28, 0.08, opacity: 0.95),
             onsetPlayhead: .rgb(1.00, 0.28, 0.08),
@@ -532,7 +520,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(0.35, 0.95, 0.62, opacity: 0.12),
             loopEdge: .rgb(0.35, 0.95, 0.62, opacity: 0.88),
             playhead: .rgb(0.82, 0.55, 1.00),
-            playheadOnOnset: .rgb(0.35, 0.95, 0.62),
             onset: .rgb(0.82, 0.55, 1.00, opacity: 0.68),
             onsetActive: .rgb(0.35, 0.95, 0.62, opacity: 0.95),
             onsetPlayhead: .rgb(0.35, 0.95, 0.62),
@@ -569,7 +556,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(0.62, 0.92, 1.00, opacity: 0.12),
             loopEdge: .rgb(0.62, 0.92, 1.00, opacity: 0.88),
             playhead: .rgb(1.00, 0.95, 0.98),
-            playheadOnOnset: .rgb(0.42, 0.78, 1.00),
             onset: .rgb(0.78, 0.92, 1.00, opacity: 0.62),
             onsetActive: .rgb(0.42, 0.78, 1.00, opacity: 0.95),
             onsetPlayhead: .rgb(0.42, 0.78, 1.00),
@@ -606,7 +592,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(0.78, 1.00, 0.12, opacity: 0.12),
             loopEdge: .rgb(0.78, 1.00, 0.12, opacity: 0.88),
             playhead: .rgb(0.95, 0.22, 0.85),
-            playheadOnOnset: .rgb(0.78, 1.00, 0.12),
             onset: .rgb(0.95, 0.22, 0.85, opacity: 0.68),
             onsetActive: .rgb(0.78, 1.00, 0.12, opacity: 0.95),
             onsetPlayhead: .rgb(0.78, 1.00, 0.12),
@@ -643,7 +628,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(0.92, 0.78, 0.42, opacity: 0.12),
             loopEdge: .rgb(0.92, 0.78, 0.42, opacity: 0.85),
             playhead: .rgb(0.98, 0.92, 0.72),
-            playheadOnOnset: .rgb(0.72, 0.48, 1.00),
             onset: .rgb(0.92, 0.78, 0.42, opacity: 0.65),
             onsetActive: .rgb(0.72, 0.48, 1.00, opacity: 0.95),
             onsetPlayhead: .rgb(0.72, 0.48, 1.00),
@@ -680,7 +664,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(1.00, 0.62, 0.22, opacity: 0.14),
             loopEdge: .rgb(1.00, 0.62, 0.22, opacity: 0.88),
             playhead: .rgb(1.00, 0.92, 0.72),
-            playheadOnOnset: .rgb(0.92, 0.12, 0.22),
             onset: .rgb(1.00, 0.62, 0.22, opacity: 0.68),
             onsetActive: .rgb(0.92, 0.12, 0.22, opacity: 0.95),
             onsetPlayhead: .rgb(0.92, 0.12, 0.22),
@@ -717,7 +700,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(0.55, 0.92, 0.88, opacity: 0.14),
             loopEdge: .rgb(0.55, 0.92, 0.88, opacity: 0.85),
             playhead: .rgb(1.00, 0.72, 0.88),
-            playheadOnOnset: .rgb(0.55, 0.92, 0.88),
             onset: .rgb(1.00, 0.72, 0.88, opacity: 0.65),
             onsetActive: .rgb(0.55, 0.92, 0.88, opacity: 0.95),
             onsetPlayhead: .rgb(0.55, 0.92, 0.88),
@@ -754,7 +736,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(0.92, 0.62, 0.32, opacity: 0.12),
             loopEdge: .rgb(0.92, 0.62, 0.32, opacity: 0.85),
             playhead: .rgb(0.98, 0.88, 0.72),
-            playheadOnOnset: .rgb(1.00, 0.32, 0.12),
             onset: .rgb(0.98, 0.62, 0.28, opacity: 0.68),
             onsetActive: .rgb(1.00, 0.32, 0.12, opacity: 0.95),
             onsetPlayhead: .rgb(1.00, 0.32, 0.12),
@@ -791,7 +772,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(0.42, 0.88, 1.00, opacity: 0.12),
             loopEdge: .rgb(0.42, 0.88, 1.00, opacity: 0.88),
             playhead: .rgb(0.42, 0.95, 1.00),
-            playheadOnOnset: .rgb(0.92, 0.42, 1.00),
             onset: .rgb(0.42, 0.95, 1.00, opacity: 0.68),
             onsetActive: .rgb(0.92, 0.42, 1.00, opacity: 0.95),
             onsetPlayhead: .rgb(0.92, 0.42, 1.00),
@@ -828,7 +808,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(0.18, 0.88, 0.78, opacity: 0.12),
             loopEdge: .rgb(0.18, 0.88, 0.78, opacity: 0.88),
             playhead: .rgb(1.00, 0.55, 0.48),
-            playheadOnOnset: .rgb(0.18, 0.88, 0.78),
             onset: .rgb(1.00, 0.55, 0.48, opacity: 0.68),
             onsetActive: .rgb(0.18, 0.88, 0.78, opacity: 0.95),
             onsetPlayhead: .rgb(0.18, 0.88, 0.78),
@@ -865,7 +844,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(0.88, 0.88, 0.88, opacity: 0.10),
             loopEdge: .rgb(0.88, 0.88, 0.88, opacity: 0.80),
             playhead: .rgb(0.95, 0.18, 0.22),
-            playheadOnOnset: .rgb(1.00, 0.92, 0.92),
             onset: .rgb(0.95, 0.18, 0.22, opacity: 0.68),
             onsetActive: .rgb(1.00, 0.92, 0.92, opacity: 0.95),
             onsetPlayhead: .rgb(1.00, 0.92, 0.92),
@@ -902,7 +880,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(1.00, 0.28, 0.72, opacity: 0.14),
             loopEdge: .rgb(1.00, 0.28, 0.72, opacity: 0.88),
             playhead: .rgb(0.42, 0.82, 1.00),
-            playheadOnOnset: .rgb(1.00, 0.55, 0.22),
             onset: .rgb(0.42, 0.82, 1.00, opacity: 0.68),
             onsetActive: .rgb(1.00, 0.55, 0.22, opacity: 0.95),
             onsetPlayhead: .rgb(1.00, 0.55, 0.22),
@@ -939,7 +916,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(0.72, 0.88, 0.32, opacity: 0.12),
             loopEdge: .rgb(0.72, 0.88, 0.32, opacity: 0.85),
             playhead: .rgb(0.95, 0.88, 0.42),
-            playheadOnOnset: .rgb(0.42, 0.88, 0.48),
             onset: .rgb(0.95, 0.88, 0.42, opacity: 0.65),
             onsetActive: .rgb(0.42, 0.88, 0.48, opacity: 0.95),
             onsetPlayhead: .rgb(0.42, 0.88, 0.48),
@@ -1004,7 +980,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
         var loopFill: ColorRef
         var loopEdge: ColorRef
         var playhead: ColorRef
-        var playheadOnOnset: ColorRef
         var onset: ColorRef
         var onsetActive: ColorRef
         var onsetPlayhead: ColorRef
@@ -1028,7 +1003,6 @@ struct WaveformColorTheme: Identifiable, Equatable {
             loopFill: .rgb(0, 0.75, 0.2, opacity: 0.12),
             loopEdge: .rgb(0, 0.75, 0.2, opacity: 0.8),
             playhead: .rgb(0.95, 0.15, 0.15, opacity: 0.9),
-            playheadOnOnset: .rgb(1, 0.55, 0, opacity: 1),
             onset: .rgb(1, 0.55, 0, opacity: 0.7),
             onsetActive: .rgb(1, 0.55, 0, opacity: 0.95),
             onsetPlayhead: .rgb(1, 0.55, 0, opacity: 1),
@@ -1044,6 +1018,40 @@ struct WaveformColorTheme: Identifiable, Equatable {
                 (1.00, 0.98, 0.92, 0.95),
             ])
         )
+
+        /// The playhead must never read as an onset marker. Keep the theme's playhead when it is
+        /// far enough from every onset color; otherwise pick the candidate farthest from them
+        /// that still stands out from the background.
+        private var distinctPlayhead: ColorRef {
+            typealias RGB = (Double, Double, Double)
+            func rgb(_ ref: ColorRef) -> RGB? {
+                if case .rgb(let r, let g, let b, _) = ref { return (r, g, b) }
+                return nil
+            }
+            func distance(_ a: RGB, _ b: RGB) -> Double {
+                ((a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1) + (a.2 - b.2) * (a.2 - b.2)).squareRoot()
+            }
+            let onsets = [onset, onsetActive, onsetPlayhead, onsetActiveCore].compactMap(rgb)
+            guard let current = rgb(playhead), !onsets.isEmpty else { return playhead }
+            func clearance(_ c: RGB) -> Double { onsets.map { distance($0, c) }.min() ?? 1 }
+            if clearance(current) >= Self.minPlayheadClearance { return playhead }
+
+            let bg: RGB? = { if case .rgb(let r, let g, let b) = background { return (r, g, b) }; return nil }()
+            let candidates: [RGB] = [
+                (0.98, 0.98, 0.98), (0.20, 0.90, 1.00), (1.00, 0.30, 0.85),
+                (0.60, 1.00, 0.20), (1.00, 0.20, 0.20), (0.40, 0.62, 1.00), (0.10, 0.10, 0.10),
+            ]
+            let best = candidates.max { a, b in
+                func score(_ c: RGB) -> Double {
+                    let visible = bg.map { distance($0, c) >= 0.5 } ?? true
+                    return clearance(c) - (visible ? 0 : 10)
+                }
+                return score(a) < score(b)
+            } ?? current
+            return .rgb(best.0, best.1, best.2)
+        }
+
+        private static let minPlayheadClearance = 0.5
 
         func resolved() -> ResolvedWaveformTheme {
             let accent = Color.accentColor
@@ -1075,8 +1083,7 @@ struct WaveformColorTheme: Identifiable, Equatable {
                 selectionEdge: selectionEdge.color(accent: accent),
                 loopFill: loopFill.color(accent: accent),
                 loopEdge: loopEdge.color(accent: accent),
-                playhead: playhead.color(accent: accent),
-                playheadOnOnset: playheadOnOnset.color(accent: accent),
+                playhead: distinctPlayhead.color(accent: accent),
                 onset: onset.color(accent: accent),
                 onsetActive: onsetActive.color(accent: accent),
                 onsetPlayhead: onsetPlayhead.color(accent: accent),

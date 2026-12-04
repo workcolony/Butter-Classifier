@@ -8,7 +8,8 @@ enum SpectralUpsampler {
             raw.chroma.count,
             raw.rms.count,
             raw.spectralCentroids.count,
-            raw.chromaSmooth.count
+            raw.chromaSmooth.count,
+            raw.timbreSmooth.count
         )
         guard sourceFrames > 1 else { return raw }
 
@@ -22,7 +23,8 @@ enum SpectralUpsampler {
             rms: upsample1D(raw.rms, sourceFrames: sourceFrames, to: target),
             spectralCentroids: upsample1D(raw.spectralCentroids, sourceFrames: sourceFrames, to: target),
             chroma: upsampleChroma(raw.chroma, sourceFrames: sourceFrames, to: target),
-            chromaSmooth: upsampleSmooth(raw.chromaSmooth, sourceFrames: sourceFrames, to: target)
+            chromaSmooth: upsampleSmooth(raw.chromaSmooth, sourceFrames: sourceFrames, to: target),
+            timbreSmooth: upsampleSmooth(raw.timbreSmooth, sourceFrames: sourceFrames, to: target)
         )
     }
 
@@ -32,7 +34,8 @@ enum SpectralUpsampler {
             rms: Array(raw.rms.prefix(count)),
             spectralCentroids: Array(raw.spectralCentroids.prefix(count)),
             chroma: Array(raw.chroma.prefix(count)),
-            chromaSmooth: Array(raw.chromaSmooth.prefix(count))
+            chromaSmooth: Array(raw.chromaSmooth.prefix(count)),
+            timbreSmooth: Array(raw.timbreSmooth.prefix(count))
         )
     }
 

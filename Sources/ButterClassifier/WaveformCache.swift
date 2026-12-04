@@ -6,6 +6,7 @@ struct CachedSpectralData {
     var spectralCentroids: [Double]
     var chroma: [[Double]]
     var chromaSmooth: [(hue: Double, saturation: Double, lightness: Double)]
+    var timbreSmooth: [(hue: Double, saturation: Double, lightness: Double)]
 }
 
 /// In-memory + on-disk cache for decoded waveform peaks and upsampled spectral data.
@@ -87,7 +88,8 @@ actor WaveformCache {
             rms: result.rms,
             spectralCentroids: result.spectralCentroids,
             chroma: result.chroma,
-            chromaSmooth: result.chromaSmooth
+            chromaSmooth: result.chromaSmooth,
+            timbreSmooth: result.timbreSmooth
         )
         let upsampled = SpectralUpsampler.upsample(raw, duration: result.duration)
         spectralMemory[key] = (yamlModifiedAt: yamlModifiedAt, data: upsampled)
@@ -244,7 +246,8 @@ actor WaveformCache {
     private func readSpectralDiskCache(audioURL: URL, yamlURL: URL) -> CachedSpectralData? {
         let cacheURL = spectralCacheURL(for: audioURL)
         guard let data = try? Data(contentsOf: cacheURL), data.count >= 36 else { return nil }
-        guard String(data: data.prefix(4), encoding: .ascii) == "SFC1" else { return nil }
+        // SFC2 adds timbre_smooth; older SFC1 caches are ignored and rebuilt from YAML.
+        guard String(data: data.prefix(4), encoding: .ascii) == "SFC2" else { return nil }
 
         let yamlMtime = data.withUnsafeBytes { $0.load(fromByteOffset: 4, as: TimeInterval.self) }
         let currentYamlMtime = fileModificationDate(yamlURL)?.timeIntervalSince1970 ?? -1
@@ -262,7 +265,10 @@ actor WaveformCache {
         let centroidBytes = frameCount * MemoryLayout<Float>.size
         let chromaBytes = frameCount * pitchClasses * MemoryLayout<Float>.size
         let smoothBytes = frameCount * 3 * MemoryLayout<Float>.size
-        guard data.count >= header + rmsBytes + centroidBytes + chromaBytes + smoothBytes else { return nil }
+        let timbreBytes = frameCount * 3 * MemoryLayout<Float>.size
+        guard data.count >= header + rmsBytes + centroidBytes + chromaBytes + smoothBytes + timbreBytes else {
+            return nil
+        }
 
         func readFloats(offset: Int, count: Int) -> [Double] {
             var values = [Float](repeating: 0, count: count)
@@ -276,6 +282,13 @@ actor WaveformCache {
             return values.map(Double.init)
         }
 
+        func hslFrames(from flat: [Double]) -> [(hue: Double, saturation: Double, lightness: Double)] {
+            (0..<frameCount).map { frame in
+                let base = frame * 3
+                return (hue: flat[base], saturation: flat[base + 1], lightness: flat[base + 2])
+            }
+        }
+
         var offset = header
         let rms = readFloats(offset: offset, count: frameCount)
         offset += rmsBytes
@@ -284,14 +297,12 @@ actor WaveformCache {
         let chromaFlat = readFloats(offset: offset, count: frameCount * pitchClasses)
         offset += chromaBytes
         let smoothFlat = readFloats(offset: offset, count: frameCount * 3)
+        offset += smoothBytes
+        let timbreFlat = readFloats(offset: offset, count: frameCount * 3)
 
         let chroma: [[Double]] = (0..<frameCount).map { frame in
             let base = frame * pitchClasses
             return Array(chromaFlat[base..<(base + pitchClasses)])
-        }
-        let chromaSmooth: [(hue: Double, saturation: Double, lightness: Double)] = (0..<frameCount).map { frame in
-            let base = frame * 3
-            return (hue: smoothFlat[base], saturation: smoothFlat[base + 1], lightness: smoothFlat[base + 2])
         }
 
         return CachedSpectralData(
@@ -299,20 +310,20 @@ actor WaveformCache {
             rms: rms,
             spectralCentroids: centroids,
             chroma: chroma,
-            chromaSmooth: chromaSmooth
+            chromaSmooth: hslFrames(from: smoothFlat),
+            timbreSmooth: hslFrames(from: timbreFlat)
         )
     }
 
     private func writeSpectralDiskCache(audioURL: URL, yamlURL: URL, data: CachedSpectralData) {
-        let frameCount = data.chroma.count
+        let frameCount = max(data.chroma.count, data.chromaSmooth.count, data.timbreSmooth.count, data.rms.count)
         guard frameCount > 0,
               data.rms.count == frameCount,
-              data.spectralCentroids.count == frameCount,
-              data.chromaSmooth.count == frameCount else { return }
+              data.spectralCentroids.count == frameCount else { return }
 
         let pitchClasses = 12
         var blob = Data()
-        blob.append(contentsOf: Array("SFC1".utf8))
+        blob.append(contentsOf: Array("SFC2".utf8))
         var yamlMtime = fileModificationDate(yamlURL)?.timeIntervalSince1970 ?? 0
         var frameCount32 = UInt32(frameCount)
         var duration = data.duration ?? 0
@@ -324,16 +335,25 @@ actor WaveformCache {
 
         appendFloats(data.rms.map(Float.init), to: &blob)
         appendFloats(data.spectralCentroids.map(Float.init), to: &blob)
-        let chromaFlat = data.chroma.flatMap { row in
-            (0..<pitchClasses).map { pitch in
+        let chromaFlat = (0..<frameCount).flatMap { frame in
+            let row = frame < data.chroma.count ? data.chroma[frame] : []
+            return (0..<pitchClasses).map { pitch in
                 Float(pitch < row.count ? row[pitch] : 0)
             }
         }
         appendFloats(chromaFlat, to: &blob)
-        let smoothFlat = data.chromaSmooth.flatMap { frame in
-            [Float(frame.hue), Float(frame.saturation), Float(frame.lightness)]
+        let smoothFlat = (0..<frameCount).flatMap { frame -> [Float] in
+            guard frame < data.chromaSmooth.count else { return [0, 0, 0] }
+            let f = data.chromaSmooth[frame]
+            return [Float(f.hue), Float(f.saturation), Float(f.lightness)]
         }
         appendFloats(smoothFlat, to: &blob)
+        let timbreFlat = (0..<frameCount).flatMap { frame -> [Float] in
+            guard frame < data.timbreSmooth.count else { return [0, 0, 0] }
+            let f = data.timbreSmooth[frame]
+            return [Float(f.hue), Float(f.saturation), Float(f.lightness)]
+        }
+        appendFloats(timbreFlat, to: &blob)
 
         try? blob.write(to: spectralCacheURL(for: audioURL), options: .atomic)
     }

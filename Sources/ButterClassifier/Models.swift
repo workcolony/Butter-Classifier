@@ -31,6 +31,8 @@ final class SampleFile {
     // Headline metrics cached from the analysis YAML.
     var duration: Double?
     var bpm: Double?
+    /// Analyzer key estimate (`key_est`), e.g. `"Am"`.
+    var keyEst: String?
     var loudnessLUFS: Double?
     var kickiness: Double?
     var swing8th: Double?
@@ -93,9 +95,17 @@ final class SampleFile {
     var editsURL: URL { EditSidecar.url(forAudioPath: path) }
 
     var effectiveBpm: Double? { editBpmOverride ?? bpm }
+    /// Classification key: edit override, else analyzer estimate.
     var effectiveKey: String? {
-        let k = editKeyOverride?.trimmingCharacters(in: .whitespaces)
-        return (k?.isEmpty == false) ? k : nil
+        let override = editKeyOverride?.trimmingCharacters(in: .whitespaces)
+        if let override, !override.isEmpty { return override }
+        let est = keyEst?.trimmingCharacters(in: .whitespaces)
+        return (est?.isEmpty == false) ? est : nil
+    }
+    /// Analyzer-native key (ignores edits), for FX coupling displays.
+    var nativeKey: String? {
+        let est = keyEst?.trimmingCharacters(in: .whitespaces)
+        return (est?.isEmpty == false) ? est : nil
     }
     var hasClassificationEdits: Bool { editsModifiedAt != nil }
 

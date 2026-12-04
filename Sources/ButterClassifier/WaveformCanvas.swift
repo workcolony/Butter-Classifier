@@ -67,6 +67,7 @@ struct WaveformCanvasLayer: View, Equatable {
     let mode: WaveformMode
     let theme: ResolvedWaveformTheme
     let model: WaveformRenderModel
+    let ribbonTint: GlassTintSource
     let viewportW: CGFloat
     let height: CGFloat
     let visibleStart: Double
@@ -79,6 +80,7 @@ struct WaveformCanvasLayer: View, Equatable {
         lhs.mode == rhs.mode
             && lhs.theme == rhs.theme
             && lhs.model == rhs.model
+            && lhs.ribbonTint == rhs.ribbonTint
             && lhs.viewportW == rhs.viewportW
             && lhs.height == rhs.height
             && lhs.visibleStart == rhs.visibleStart
@@ -103,12 +105,13 @@ struct WaveformCanvasLayer: View, Equatable {
                     filled: true,
                     detailed: mode == .supersample
                 )
-            case .glass:
+            case .glass, .timbre:
                 Self.drawGlassWaveform(
                     ctx: ctx,
                     size: size,
                     theme: theme,
                     model: model,
+                    tint: mode == .timbre ? .timbre : .pitch,
                     visibleStart: visibleStart,
                     visibleEnd: visibleEnd,
                     duration: duration
@@ -129,6 +132,7 @@ struct WaveformCanvasLayer: View, Equatable {
                     size: size,
                     theme: theme,
                     model: model,
+                    tint: ribbonTint,
                     visibleStart: visibleStart,
                     visibleEnd: visibleEnd,
                     duration: duration
@@ -266,6 +270,7 @@ struct WaveformCanvasLayer: View, Equatable {
         size: CGSize,
         theme: ResolvedWaveformTheme,
         model: WaveformRenderModel,
+        tint: GlassTintSource,
         visibleStart: Double,
         visibleEnd: Double,
         duration: Double
@@ -283,7 +288,12 @@ struct WaveformCanvasLayer: View, Equatable {
             fillOpacityOverride: min(theme.waveFillOpacity, 0.14)
         )
 
-        let frames = max(model.chromaSmooth.count, model.chroma.count, model.rms.count)
+        let frames = max(
+            model.timbreSmooth.count,
+            model.chromaSmooth.count,
+            model.chroma.count,
+            model.rms.count
+        )
         guard frames > 0, duration > 0 else { return }
 
         let startFrame = max(0, min(frames - 1, Int(floor(visibleStart / duration * Double(frames)))))
@@ -311,9 +321,13 @@ struct WaveformCanvasLayer: View, Equatable {
             let color: Color
             switch sample {
             case .aggregate(let lo, let hi):
-                color = glassColor(model: model, at: dominantGlassFrame(model: model, from: lo, through: hi))
+                color = glassColor(
+                    model: model,
+                    tint: tint,
+                    at: dominantGlassFrame(model: model, tint: tint, from: lo, through: hi)
+                )
             case .lerp(let f0, let f1, let frac):
-                color = lerpedGlassColor(model: model, frame0: f0, frame1: f1, frac: frac)
+                color = lerpedGlassColor(model: model, tint: tint, frame0: f0, frame1: f1, frac: frac)
             }
 
             let tintOpacity = min(0.78, theme.glassTintOpacity * densityBoost)
@@ -566,12 +580,13 @@ struct WaveformCanvasLayer: View, Equatable {
 
     private static func lerpedGlassColor(
         model: WaveformRenderModel,
+        tint: GlassTintSource,
         frame0: Int,
         frame1: Int,
         frac: Double
     ) -> Color {
-        let c0 = glassRGB(model: model, at: frame0)
-        let c1 = glassRGB(model: model, at: frame1)
+        let c0 = glassRGB(model: model, tint: tint, at: frame0)
+        let c1 = glassRGB(model: model, tint: tint, at: frame1)
         return Color(
             red: c0.red + (c1.red - c0.red) * frac,
             green: c0.green + (c1.green - c0.green) * frac,
@@ -629,11 +644,12 @@ struct WaveformCanvasLayer: View, Equatable {
         size: CGSize,
         theme: ResolvedWaveformTheme,
         model: WaveformRenderModel,
+        tint: GlassTintSource,
         visibleStart: Double,
         visibleEnd: Double,
         duration: Double
     ) {
-        let frames = max(model.spectralCentroids.count, model.rms.count)
+        let frames = max(model.spectralCentroids.count, model.rms.count, model.timbreSmooth.count, model.chromaSmooth.count)
         guard frames > 1, duration > 0 else {
             drawClassicWaveform(
                 ctx: ctx,
@@ -657,22 +673,24 @@ struct WaveformCanvasLayer: View, Equatable {
         let maxC = model.drawStats.centroidMax
         let maxR = max(model.drawStats.rmsMax, 0.001)
         let span = max(visibleEnd - visibleStart, 0.0001)
+        let centroidSpan = max(maxC - minC, 0.0001)
 
         for i in startFrame..<endFrame {
             let t0 = Double(i) / Double(frames - 1) * duration
             let t1 = Double(i + 1) / Double(frames - 1) * duration
             let x0 = CGFloat((t0 - visibleStart) / span) * size.width
             let x1 = CGFloat((t1 - visibleStart) / span) * size.width
-            let c0 = (centroids[i] - minC) / (maxC - minC)
-            let c1 = (centroids[min(i + 1, centroids.count - 1)] - minC) / (maxC - minC)
+            let c0 = centroids.isEmpty ? 0.5 : ((centroids[safe: i] ?? minC) - minC) / centroidSpan
+            let c1 = centroids.isEmpty
+                ? 0.5
+                : ((centroids[safe: min(i + 1, centroids.count - 1)] ?? minC) - minC) / centroidSpan
             let y0 = size.height * (0.88 - 0.76 * CGFloat(c0))
             let y1 = size.height * (0.88 - 0.76 * CGFloat(c1))
             // Thick at low pitch (bottom), thin at high pitch (top); RMS adds a lighter pulse.
             let lowBias = pow(max(0, 1 - c0), 1.6)
             let rmsNorm = (model.rms[safe: i] ?? 0) / maxR
             let w0 = CGFloat(1.2 + lowBias * 18 + rmsNorm * 4)
-            let pitch0 = LibraryFeatures.pitchScalar(fromCentroid: centroids[i])
-            let rgb = LibraryFeatures.color(forPitch: pitch0)
+            let rgb = glassRGB(model: model, tint: tint, at: i)
 
             var segment = Path()
             segment.move(to: CGPoint(x: x0, y: y0))
@@ -823,26 +841,74 @@ struct WaveformCanvasLayer: View, Equatable {
         }
     }
 
-    private static func glassColor(model: WaveformRenderModel, at frame: Int) -> Color {
-        let rgb = glassRGB(model: model, at: frame)
+    private static func glassColor(
+        model: WaveformRenderModel,
+        tint: GlassTintSource,
+        at frame: Int
+    ) -> Color {
+        let rgb = glassRGB(model: model, tint: tint, at: frame)
         return Color(red: rgb.red, green: rgb.green, blue: rgb.blue)
     }
 
-    private static func glassRGB(model: WaveformRenderModel, at frame: Int) -> (red: Double, green: Double, blue: Double) {
-        if frame < model.chromaSmooth.count {
-            let hsl = model.chromaSmooth[frame]
+    private static func glassRGB(
+        model: WaveformRenderModel,
+        tint: GlassTintSource,
+        at frame: Int
+    ) -> (red: Double, green: Double, blue: Double) {
+        if let hsl = resolvedGlassHSL(model: model, tint: tint, at: frame) {
             let saturation = min(1, hsl.saturation * 1.28 + 0.14)
             let lightness = min(0.68, hsl.lightness * 0.72 + 0.10)
             return hslToRgb(h: hsl.hue / 360, s: saturation, l: lightness)
         }
-        if frame < model.chroma.count, let maxPitch = model.chroma[frame].enumerated().max(by: { $0.element < $1.element })?.offset {
+        if tint == .pitch,
+           frame < model.chroma.count,
+           let maxPitch = model.chroma[frame].enumerated().max(by: { $0.element < $1.element })?.offset {
             return chromaPitchColor(pitchClass: maxPitch, strength: 1)
         }
         let pitch = LibraryFeatures.pitchScalar(fromCentroid: model.spectralCentroids[safe: frame] ?? 2000)
         return LibraryFeatures.color(forPitch: pitch)
     }
 
-    private static func dominantGlassFrame(model: WaveformRenderModel, from start: Int, through end: Int) -> Int {
+    /// Pitch Glass uses harmonic chroma_smooth, falling back to Timbre when pitch is flat (drums).
+    private static func resolvedGlassHSL(
+        model: WaveformRenderModel,
+        tint: GlassTintSource,
+        at frame: Int
+    ) -> (hue: Double, saturation: Double, lightness: Double)? {
+        switch tint {
+        case .timbre:
+            guard frame < model.timbreSmooth.count else { return nil }
+            return model.timbreSmooth[frame]
+        case .pitch:
+            if !isFlatChromaSmooth(model.chromaSmooth), frame < model.chromaSmooth.count {
+                return model.chromaSmooth[frame]
+            }
+            if frame < model.timbreSmooth.count {
+                return model.timbreSmooth[frame]
+            }
+            if frame < model.chromaSmooth.count {
+                return model.chromaSmooth[frame]
+            }
+            return nil
+        }
+    }
+
+    private static func isFlatChromaSmooth(
+        _ frames: [(hue: Double, saturation: Double, lightness: Double)]
+    ) -> Bool {
+        guard frames.count > 2 else { return true }
+        let lights = frames.map(\.lightness)
+        let mean = lights.reduce(0, +) / Double(lights.count)
+        let variance = lights.reduce(0.0) { $0 + ($1 - mean) * ($1 - mean) } / Double(lights.count)
+        return sqrt(variance) < 0.02
+    }
+
+    private static func dominantGlassFrame(
+        model: WaveformRenderModel,
+        tint: GlassTintSource,
+        from start: Int,
+        through end: Int
+    ) -> Int {
         guard start < end else { return start }
         var bestFrame = start
         var bestRMS = -Double.infinity
@@ -855,16 +921,16 @@ struct WaveformCanvasLayer: View, Equatable {
         }
         if bestRMS > 0 { return bestFrame }
 
-        var bestChroma = -Double.infinity
+        var bestStrength = -Double.infinity
         for frame in start...end {
-            guard frame < model.chromaSmooth.count else { continue }
-            let strength = model.chromaSmooth[frame].saturation + model.chromaSmooth[frame].lightness
-            if strength > bestChroma {
-                bestChroma = strength
+            guard let hsl = resolvedGlassHSL(model: model, tint: tint, at: frame) else { continue }
+            let strength = hsl.saturation + hsl.lightness
+            if strength > bestStrength {
+                bestStrength = strength
                 bestFrame = frame
             }
         }
-        if bestChroma > 0 { return bestFrame }
+        if bestStrength > 0 { return bestFrame }
 
         return start + (end - start) / 2
     }

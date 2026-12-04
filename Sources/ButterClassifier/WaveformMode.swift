@@ -5,6 +5,7 @@ enum WaveformMode: String, CaseIterable, Identifiable {
     case original
     case supersample
     case glass
+    case timbre
     case chromagram
     case ribbon
     case spectrogram
@@ -16,6 +17,7 @@ enum WaveformMode: String, CaseIterable, Identifiable {
         case .original: return "Original"
         case .supersample: return "Supersample"
         case .glass: return "Glass"
+        case .timbre: return "Timbre"
         case .chromagram: return "Chroma"
         case .ribbon: return "Ribbon"
         case .spectrogram: return "Spectrogram"
@@ -28,6 +30,7 @@ enum WaveformMode: String, CaseIterable, Identifiable {
         case .original: return "Orig"
         case .supersample: return "Super"
         case .glass: return "Glass"
+        case .timbre: return "Timbre"
         case .chromagram: return "Chroma"
         case .ribbon: return "Ribbon"
         case .spectrogram: return "Spec"
@@ -37,13 +40,18 @@ enum WaveformMode: String, CaseIterable, Identifiable {
     var needsAnalysis: Bool {
         switch self {
         case .original, .supersample, .spectrogram: return false
-        case .glass, .chromagram, .ribbon: return true
+        case .glass, .timbre, .chromagram, .ribbon: return true
         }
     }
 
     /// Mel spectrogram is computed on-demand from audio (Accelerate STFT), not from YAML.
     var needsSpectrogram: Bool {
         self == .spectrogram
+    }
+
+    /// Soft chroma wash: Pitch Glass uses harmonic chroma_smooth; Timbre Glass uses SSP-style band energy.
+    var usesGlassTint: Bool {
+        self == .glass || self == .timbre
     }
 
     var waveformBins: Int {
@@ -57,6 +65,21 @@ enum WaveformMode: String, CaseIterable, Identifiable {
     /// Original = subsampled view; supersample = full canonical resolution.
     var usesCanonicalWaveform: Bool {
         self == .original || self == .supersample
+    }
+}
+
+/// Which HSL series tints Glass / Ribbon.
+enum GlassTintSource: String, CaseIterable, Identifiable {
+    case pitch
+    case timbre
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .pitch: return "Pitch"
+        case .timbre: return "Timbre"
+        }
     }
 }
 
@@ -75,8 +98,10 @@ struct WaveformRenderModel: Equatable {
     var spectralCentroids: [Double]
     /// One frame per analysis hop; each frame has 12 pitch-class values.
     var chroma: [[Double]]
-    /// HSL tuples aligned with chroma frames (hue 0–360).
+    /// Harmonic Pitch Glass HSL (hue 0–360).
     var chromaSmooth: [(hue: Double, saturation: Double, lightness: Double)]
+    /// SSP/lite Timbre Glass HSL (band energy → hue, RMS → lightness).
+    var timbreSmooth: [(hue: Double, saturation: Double, lightness: Double)]
     var spectrogram: SpectrogramData
     var drawStats: WaveformDrawStats
 
@@ -87,12 +112,13 @@ struct WaveformRenderModel: Equatable {
         spectralCentroids: [],
         chroma: [],
         chromaSmooth: [],
+        timbreSmooth: [],
         spectrogram: .empty,
         drawStats: WaveformDrawStats()
     )
 
     var hasSpectralData: Bool {
-        !rms.isEmpty || !chroma.isEmpty
+        !rms.isEmpty || !chroma.isEmpty || !chromaSmooth.isEmpty || !timbreSmooth.isEmpty
     }
 
     var hasSpectrogramData: Bool {
@@ -107,6 +133,7 @@ struct WaveformRenderModel: Equatable {
             && lhs.spectralCentroids.count == rhs.spectralCentroids.count
             && lhs.chroma.count == rhs.chroma.count
             && lhs.chromaSmooth.count == rhs.chromaSmooth.count
+            && lhs.timbreSmooth.count == rhs.timbreSmooth.count
             && lhs.spectrogram.frameCount == rhs.spectrogram.frameCount
             && lhs.spectrogram.bandCount == rhs.spectrogram.bandCount
             && lhs.spectrogram.hopSamples == rhs.spectrogram.hopSamples
@@ -125,6 +152,7 @@ struct WaveformRenderModel: Equatable {
             spectralCentroids: [],
             chroma: [],
             chromaSmooth: [],
+            timbreSmooth: [],
             spectrogram: .empty,
             drawStats: WaveformDrawStats()
         )
@@ -144,6 +172,7 @@ struct WaveformRenderModel: Equatable {
             spectralCentroids: [],
             chroma: [],
             chromaSmooth: [],
+            timbreSmooth: [],
             spectrogram: spectrogram,
             drawStats: WaveformDrawStats()
         )
@@ -170,6 +199,7 @@ struct WaveformRenderModel: Equatable {
                 spectralCentroids: [],
                 chroma: [],
                 chromaSmooth: [],
+                timbreSmooth: [],
                 spectrogram: .empty,
                 drawStats: WaveformDrawStats()
             )
@@ -188,6 +218,7 @@ struct WaveformRenderModel: Equatable {
             spectralCentroids: spectral.spectralCentroids,
             chroma: spectral.chroma,
             chromaSmooth: spectral.chromaSmooth,
+            timbreSmooth: spectral.timbreSmooth,
             spectrogram: .empty,
             drawStats: drawStats
         )

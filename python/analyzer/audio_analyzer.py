@@ -25,9 +25,34 @@ essentia.log.infoActive = False
 frame_size = 2048 # Bigger is better to detect lower frequencies - 1024 can detect down to 85hz
 hop_size = 512 # Smaller is better to detect onsets quickly -- 256 means .005 secs
 sig_digits = 3
+YAML_DUMPER = getattr(yaml, 'CDumper', yaml.Dumper) # libyaml writer: identical output, ~3× faster on multi-MB sidecars
 MAX_ABS_SAMPLE = 1000.0 # Float WAVs are nominally in [-1, 1]; a peak past this (e.g. an unstable-filter blowup to ~1e29) is treated as corrupt and the file is skipped.
 STD_DEV_QUARTER = 0.02 # How statistically consistent the quarter note offset should be before we adjust the grid.   Smaller is stricter
 GRID_OFFSET_DIVISOR = 8 # 8 for 32nd notes, 4 for 16th notes, 2 for 8th notes -- this is the size of the window that we consider when looking for an overall grid offset (like dcbias for rhythm)
+ONSET_RATE_SR = 44100 # essentia OnsetRate only accepts 44.1 kHz audio
+ONSET_SEARCH_BEFORE = 0.030 # seconds before a detector onset to look for the true attack (wider reaches into a previous legato note)
+ONSET_SEARCH_AFTER = 0.050 # seconds after a detector onset to look for the attack peak
+ONSET_RISE_FRACTION = 0.10 # attack starts where the envelope first rises past this fraction of floor→peak
+ONSET_HOLD = 0.012 # peak-hold span; bridges zero crossings of tones down to ~40 Hz
+ONSET_PREROLL = 0.0 # attack is snapped to its zero crossing, so no extra lead is needed
+# Band-leveled onset detector (catches gentle attacks OnsetRate misses).
+# Each band's RMS envelope is measured in dB with a floor ONSET_LEVEL_RANGE_DB
+# below that band's peak, so a quiet pad swelling 8 dB scores like a loud kick
+# rising 8 dB. Bands run bottom-up so low/mid swells aren't masked by highs.
+ONSET_BANDS = ((20, 150, 0.025), (150, 600, 0.008), (600, 3000, 0.004), (3000, None, 0.002))  # (lo Hz, hi Hz, refine peak-hold s)
+ONSET_HOP = 0.005 # seconds between envelope frames
+ONSET_RISE_LAG = 0.025 # rise is measured over this span, long enough for slow attacks
+ONSET_LEVEL_RANGE_DB = 45.0 # envelope floor below each band's peak
+ONSET_ABS_FLOOR_DB = -75.0 # absolute floor so near-silent bands stay quiet
+ONSET_DENSITIES = ('RELAX', 'LOOSE', 'MED', 'TIGHT', 'BUSY')
+ONSET_MIN_RISE_DB = {'RELAX': 10.0, 'LOOSE': 8.0, 'MED': 6.0, 'TIGHT': 4.5, 'BUSY': 3.0} # leveled rise an onset needs
+ONSET_MIN_GAP = {'RELAX': 0.12, 'LOOSE': 0.09, 'MED': 0.06, 'TIGHT': 0.045, 'BUSY': 0.03} # seconds between onsets
+# Leveled mode only — onsets found by the band detector itself, which must clear a higher bar
+# than OnsetRate onsets so beating chords, vibrato and drone wobble don't register.
+ONSET_BAND_MIN_RISE_DB = {'RELAX': 15.0, 'LOOSE': 12.0, 'MED': 10.0, 'TIGHT': 8.0, 'BUSY': 6.0}
+ONSET_BAND_MIN_GAP = {'RELAX': 0.30, 'LOOSE': 0.20, 'MED': 0.15, 'TIGHT': 0.12, 'BUSY': 0.10} # seconds between band onsets
+ONSET_SUSTAIN = 0.080 # seconds the band must hold at least half its rise (swell, not wobble)
+ONSET_BAND_RELEVANCE_DB = 30.0 # band must be within this of the loudest band after the rise
 
 
 # Butterworth filter design functions
@@ -96,6 +121,161 @@ def estimate_kickiness(y, sr, threshold=0.75, hop_length=4096):
     strong_onsets = onsets > threshold
 
     return strong_onsets.sum()
+
+def attack_start(y, sr, t, lo_t, hi_t, hold=ONSET_HOLD):
+    """
+    Sample where the attack nearest t begins: backtrack from the window's peak to where
+    the envelope falls below ONSET_RISE_FRACTION of floor→peak, then back to the zero
+    crossing the attack starts from.
+
+    The envelope is a trailing peak-hold (running max of |y| over `hold`), so the zero
+    crossings of a low drum don't read as silence inside the hit — a short moving
+    average stopped the backtrack a few cycles into the hit.
+    """
+    from scipy.ndimage import maximum_filter1d
+    lo, hi = max(0, int(lo_t * sr)), min(len(y), int(hi_t * sr))
+    if hi - lo < 4:
+        return t
+    size = max(1, int(sr * hold))
+    # origin shifts the window to trail each sample; a centered one rises before the hit.
+    env = maximum_filter1d(np.abs(y[lo:hi]), size=size, origin=(size - 1) // 2)
+    peak = int(np.argmax(env))
+    floor = float(env[:peak + 1].min())
+    threshold = floor + ONSET_RISE_FRACTION * (float(env[peak]) - floor)
+    j = peak
+    while j > 0 and env[j - 1] > threshold:
+        j -= 1
+    s = lo + j
+    limit = max(lo, s - int(sr * 0.005))
+    sign = y[s] >= 0
+    while s > limit and (y[s - 1] >= 0) == sign:
+        s -= 1
+    return max(0.0, s / sr - ONSET_PREROLL)
+
+def refine_onsets(y, sr, onsets, bands=None):
+    """
+    Move each detector onset to the start of its attack at sample resolution.
+    OnsetRate reports on an 11.6 ms frame grid and fires a little before or after
+    the transient; slicing and loop braces want the point where the hit begins.
+    Search windows are clamped between neighbouring onsets so one hit can't
+    steal another's attack. `onsets` may hold (time, band) pairs; a band index
+    refines against that band's filtered signal from `bands` instead of the full signal.
+    """
+    if len(onsets) == 0 or len(y) == 0:
+        return []
+    items = sorted((o if isinstance(o, tuple) else (float(o), None)) for o in onsets)
+    refined = []
+    for i, (t, band) in enumerate(items):
+        lo_t = t - ONSET_SEARCH_BEFORE
+        if refined:
+            lo_t = max(lo_t, refined[-1] + 0.010)
+        hi_t = t + ONSET_SEARCH_AFTER
+        if i + 1 < len(items):
+            hi_t = min(hi_t, (t + items[i + 1][0]) / 2)
+        if band is None or bands is None:
+            refined.append(attack_start(y, sr, t, lo_t, hi_t))
+        else:
+            signal, hold = bands[band]
+            refined.append(attack_start(signal, sr, t, lo_t, hi_t, hold=hold))
+    deduped = []
+    for t in refined:
+        if not deduped or t - deduped[-1] > 0.010:
+            deduped.append(t)
+    return deduped
+
+def leveled_band_rise(y, sr):
+    """
+    Per-band leveled rise curves. Returns (rise[band, frame] in dB, floored
+    level[band, frame] in dB, per-band (filtered signal, peak-hold s) for refinement).
+    rise is how many dB the band's RMS climbs
+    over ONSET_RISE_LAG starting at that frame, with each band floored
+    ONSET_LEVEL_RANGE_DB below its own peak — a level-independent measure.
+    """
+    from scipy.signal import butter as butter_design, sosfiltfilt
+    hop = max(1, int(sr * ONSET_HOP))
+    win = 2 * hop
+    lag = max(1, int(round(ONSET_RISE_LAG / ONSET_HOP)))
+    n_frames = max(1, (len(y) - win) // hop + 1)
+    rises, levels, bands = [], [], []
+    for lo_hz, hi_hz, hold in ONSET_BANDS:
+        nyq = sr / 2
+        if lo_hz >= nyq * 0.9:
+            rises.append(np.zeros(n_frames))
+            levels.append(np.full(n_frames, ONSET_ABS_FLOOR_DB))
+            bands.append((np.zeros(len(y)), hold))
+            continue
+        if hi_hz is None or hi_hz >= nyq * 0.95:
+            sos = butter_design(4, lo_hz / nyq, btype='high', output='sos')
+        else:
+            sos = butter_design(4, [lo_hz / nyq, hi_hz / nyq], btype='band', output='sos')
+        yb = sosfiltfilt(sos, y)
+        sq = np.lib.stride_tricks.sliding_window_view(yb ** 2, win)[::hop][:n_frames]
+        db = 10 * np.log10(sq.mean(axis=1) + 1e-12)
+        db = np.maximum(db, max(db.max() - ONSET_LEVEL_RANGE_DB, ONSET_ABS_FLOOR_DB))
+        rise = np.zeros(n_frames)
+        rise[:-lag] = db[lag:] - db[:-lag]
+        rises.append(np.maximum(rise, 0.0))
+        levels.append(db)
+        bands.append((yb, hold))
+    return np.array(rises), np.array(levels), bands
+
+def detect_onsets(y, sr, detector_onsets, density='MED', mode='standard'):
+    """
+    Thin OnsetRate's onsets by density and, in 'leveled' mode, add band-leveled
+    rise peaks. Every candidate is scored by its strongest leveled band rise
+    nearby; weak ones (drone wobble, reverb tails) drop out at sparser
+    densities. 'leveled' also adds gentle swells OnsetRate never reported.
+    """
+    density = density.upper() if isinstance(density, str) and density.upper() in ONSET_DENSITIES else 'MED'
+    min_rise, min_gap = ONSET_MIN_RISE_DB[density], ONSET_MIN_GAP[density]
+    band_rise, band_gap = ONSET_BAND_MIN_RISE_DB[density], ONSET_BAND_MIN_GAP[density]
+    rises, levels, bands = leveled_band_rise(y, sr)
+    combined = rises.max(axis=0)
+    best_band = rises.argmax(axis=0)
+    n = len(combined)
+    reach = max(1, int(round(0.025 / ONSET_HOP)))
+    lag = max(1, int(round(ONSET_RISE_LAG / ONSET_HOP)))
+    hold = max(1, int(round(ONSET_SUSTAIN / ONSET_HOP)))
+
+    def strength(t):
+        f = int(round(t / ONSET_HOP))
+        a, z = max(0, f - reach), min(n, f + reach + 1)
+        return float(combined[a:z].max()) if z > a else 0.0
+
+    def is_swell(f, b, v):
+        top = min(n - 1, f + lag)
+        held = levels[b, top:min(n, top + hold)]
+        return (len(held) > 0 and held.min() >= levels[b, f] + 0.5 * v
+                and levels[b, top] >= levels[:, top].max() - ONSET_BAND_RELEVANCE_DB)
+
+    candidates = [(strength(t), float(t), None) for t in detector_onsets]  # (score, time, band)
+    if mode == 'leveled':
+        for f in range(1, n - 1):
+            v = combined[f]
+            if v >= band_rise and v >= combined[f - 1] and v > combined[f + 1] and is_swell(f, int(best_band[f]), v):
+                candidates.append((float(v), f * ONSET_HOP, int(best_band[f])))
+
+    kept = []
+    # Detector onsets win ties at the same strength: they carry better timing on hard hits.
+    for score, t, band in sorted(candidates, key=lambda c: (-c[0], c[2] is not None)):
+        if score < min_rise:
+            continue
+        if any(abs(t - u) < (band_gap if band is not None and b is not None else min_gap)
+               for _, u, b in kept):
+            continue
+        kept.append((score, t, band))
+    return refine_onsets(y, sr, [(t, band) for _, t, band in kept], bands)
+
+def detect_file_onsets(filepath, onset_density='MED', onset_mode='standard'):
+    """Onset times exactly as analyze_file would store them, without the rest of the
+    analysis or a sidecar — for the onset tuner's preview."""
+    y_native, sr_native = librosa.load(filepath, sr=None, mono=True)
+    y_native = np.nan_to_num(y_native, nan=0.0, posinf=0.0, neginf=0.0)
+    y_onset = y_native if sr_native == ONSET_RATE_SR else librosa.resample(
+        y_native, orig_sr=sr_native, target_sr=ONSET_RATE_SR)
+    raw_onsets, _ = OnsetRate()(e_array(y_onset))
+    onsets = detect_onsets(y_native, sr_native, raw_onsets, density=onset_density, mode=onset_mode)
+    return sorted({0.0 if t < 0.04 else round(float(t), 4) for t in onsets})
 
 def calculate_swing(all_onsets, tempo):
     """
@@ -220,7 +400,7 @@ def bpm_from_filename(s: str) -> float:
 
 
 
-def analyze_file(filepath, bpm_override=None):
+def analyze_file(filepath, bpm_override=None, onset_density='MED', onset_mode='standard', onset_times=None):
     print("--- RUNNING LATEST SCRIPT VERSION ---") # <--- ADD THIS LINE
 
     print(f'\analyze_file file: {filepath}')
@@ -284,6 +464,7 @@ def analyze_file(filepath, bpm_override=None):
             'std_swing_8th': 0.0, 'std_swing_16th': 0.0, 'avg_offset_quarter': 0.0, 'std_offset_quarter': 0.0,
             'weak_8th_count': 0, 'weak_16th_count': 0, 'avg_tempogram_ratio': [], 'spectral_centroids': [],
             'spectral_contrast': [], 'spectral_flatness': [], 'chroma': [], 'chroma_cens': [], 'chroma_smooth': [],
+            'timbre_smooth': [], 'key_est': None,
             'cepstral_coefficients': [], 'onset_times': [], 'autocorrelation_periods': [],
             'autocorrelation_strengths': [], 'mfcc': [], 'spectral_rolloff': [], 'zero_crossing_rate': [],
             'hpcp': [], 'integrated_loudness_ebur128': 0.0
@@ -331,19 +512,31 @@ def analyze_file(filepath, bpm_override=None):
     # Chroma feature extraction.
     chroma = trunc(librosa.feature.chroma_stft(y=y, sr=sr, n_fft=adjusted_frame_size, hop_length=adjusted_hop_size), decs=sig_digits)
     chroma_cens = trunc(librosa.feature.chroma_cens(y=y, sr=sr), decs=sig_digits)
+    key_est = estimate_key_from_chroma(chroma_cens)
 
-    # Onset detection
-    sr_factor = 44100.0 / sr
+    # Onset detection. OnsetRate is hard-wired to 44.1 kHz input, so it gets its
+    # own 44.1 kHz copy of the file (from the native-rate audio, keeping the
+    # highs its HFC detector relies on); its times are then real seconds.
+    # Supplied onset_times (the Lite + Butter engine) skip detection and are only
+    # refined to the attack.
     try:
-        onset_rate = OnsetRate() 
-        wronsets, onset_rate_value  = onset_rate(y)
+        y_native, sr_native = librosa.load(filepath, sr=None, mono=True)
+        y_native = np.nan_to_num(y_native, nan=0.0, posinf=0.0, neginf=0.0)
+        if onset_times is None:
+            y_onset = y_native if sr_native == ONSET_RATE_SR else librosa.resample(
+                y_native, orig_sr=sr_native, target_sr=ONSET_RATE_SR)
+            onset_rate = OnsetRate()
+            raw_onsets, onset_rate_value = onset_rate(e_array(y_onset))
     except Exception as e:
         print(f"\tError running OnsetRate: {e}")
         return None
-    onsets = [onset + 0.005 for onset in wronsets]
     # Plain Python floats required: this essentia build rejects np.float32
     # lists for BeatsLoudness' beats parameter ("cannot convert ... VECTOR_REAL").
-    corrected_onsets = [float(onset * sr_factor) for onset in onsets]
+    if onset_times is None:
+        detected = detect_onsets(y_native, sr_native, raw_onsets, density=onset_density, mode=onset_mode)
+    else:
+        detected = refine_onsets(y_native, sr_native, onset_times)
+    corrected_onsets = [float(t) for t in detected]
     print(f'\tCorrected onsets: {np.around(corrected_onsets, 3)}')
 
     # Beats Loudness analysis
@@ -396,7 +589,7 @@ def analyze_file(filepath, bpm_override=None):
     pitch_salience_weighted_rms = (get_pitch_salience_weighted_rms(y, sr) / avg_rms) * 100 
     print('\tpitch_salience_weighted_rms', pitch_salience_weighted_rms)
 
-    # Chroma filter, harmonic extraction, and smoothing.
+    # Chroma filter, harmonic extraction, and smoothing (Pitch Glass).
     chroma_orig = librosa.feature.chroma_cqt(y=y, sr=sr,  hop_length=adjusted_hop_size)
     y_harm = librosa.effects.harmonic(y=y, margin=8)
     chroma_harm = librosa.feature.chroma_cqt(y=y_harm, sr=sr, hop_length=adjusted_hop_size)
@@ -404,6 +597,10 @@ def analyze_file(filepath, bpm_override=None):
     chroma_smooth = scipy.ndimage.median_filter(chroma_filter, size=(1, 9))
     hsl_list = chroma_to_list(chroma_smooth, sig_digits)
     print('\tchroma_harm', np.mean(chroma_harm))
+
+    # Timbre Glass: SSP/lite-style band energy → hue, RMS → lightness (tracks drums).
+    timbre_hsl = compute_timbre_smooth(y, sr, adjusted_hop_size, adjusted_frame_size, sig_digits)
+    print('\ttimbre_smooth frames', len(timbre_hsl))
 
     # Autocorrelation
     autocorr_frame_size = adjusted_frame_size * 20
@@ -556,6 +753,7 @@ def analyze_file(filepath, bpm_override=None):
         'pitch_salience': round(float(pitch_salience_weighted_rms), sig_digits),
         'kickiness': round(float(kickiness), sig_digits),
         'bpm_est': round(bpm_override or float(tempo.tolist()[0]), sig_digits),
+        'key_est': key_est,
         'rms': [round(float(v), sig_digits) for v in rms.tolist()[0]],
         'avg_swing_8th': round(float(avg_swing_8th), sig_digits),
         'avg_swing_16th': round(float(avg_swing_16th), sig_digits),
@@ -572,8 +770,12 @@ def analyze_file(filepath, bpm_override=None):
         'chroma':  formatted_chroma,
         'chroma_cens': [[round(float(v), sig_digits) for v in frame] for frame in zip(*chroma_cens.tolist())],
         'chroma_smooth': hsl_list,
+        'timbre_smooth': timbre_hsl,
         'cepstral_coefficients': [[round(float(v), sig_digits) for v in frame] for frame in cepstral_coefficients.tolist()],
         'onset_times': [round(float(v), sig_digits) for v in all_onsets.tolist()],
+        'onset_density': onset_density,
+        'onset_mode': onset_mode,
+        'analyzer': 'butter' if onset_times is None else 'butter+lite',
         'autocorrelation_periods': autocorr_periods,
         'autocorrelation_strengths': autocorr_strengths,
         
@@ -698,6 +900,28 @@ def get_pitch_salience_weighted_rms(y, sr, window_size=512, hop_size=256):
   return mean_pitch_salience_weighted_rms
 
 
+_NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
+
+
+def estimate_key_from_chroma(chroma_cens):
+    """Dominant pitch-class from mean CENS; minor if the minor third outweighs the major."""
+    if chroma_cens is None:
+        return None
+    arr = np.asarray(chroma_cens, dtype=float)
+    if arr.ndim != 2 or arr.shape[0] < 12:
+        return None
+    profile = np.mean(arr[:12], axis=1)
+    if float(np.sum(profile)) < 1e-9:
+        return None
+    root = int(np.argmax(profile))
+    minor_third = float(profile[(root + 3) % 12])
+    major_third = float(profile[(root + 4) % 12])
+    name = _NOTE_NAMES[root]
+    if minor_third > major_third * 1.05:
+        return name + 'm'
+    return name
+
+
 # Converts chroma_smooth to a list of hsl tuples
 def chroma_to_list(chroma_smooth, sig_digits):
     hsl_list = []
@@ -711,6 +935,29 @@ def chroma_to_list(chroma_smooth, sig_digits):
         hsl_tuple = [round(float(v), sig_digits) for v in [hue,saturation,lightness]]
         hsl_list.append(hsl_tuple)
     return hsl_list
+
+
+def compute_timbre_smooth(y, sr, hop_length, frame_length, sig_digits):
+    """Band-energy HSL series matching ButterLite / SSP Glass (tracks percussion)."""
+    n_fft = max(256, int(frame_length) if frame_length else 2048)
+    n_fft = 2 ** int(np.log2(n_fft))
+    S = np.abs(librosa.stft(y, n_fft=n_fft, hop_length=hop_length))
+    freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
+    low = S[(freqs >= 1) & (freqs < 300)].sum(axis=0)
+    mid = S[(freqs >= 300) & (freqs < 3000)].sum(axis=0)
+    high = S[freqs >= 3000].sum(axis=0)
+    rms = librosa.feature.rms(y=y, frame_length=n_fft, hop_length=hop_length)[0]
+    n = min(len(low), len(mid), len(high), len(rms))
+    hsl = []
+    for i in range(n):
+        e_sum = float(low[i] + mid[i] + high[i]) + 1e-9
+        hue = (float(low[i]) * 30.0 + float(mid[i]) * 180.0 + float(high[i]) * 300.0) / e_sum
+        spread = (max(float(low[i]), float(mid[i]), float(high[i])) -
+                  min(float(low[i]), float(mid[i]), float(high[i]))) / e_sum
+        sat = max(0.15, min(1.0, spread * 2.0))
+        light = min(0.7, float(rms[i]) * 2.5 + 0.08)
+        hsl.append([round(hue, 3), round(sat, 4), round(light, 4)])
+    return hsl
 
 
 def align_onsets(onsets_dict, tolerance_window):
@@ -752,12 +999,13 @@ def process_wav_file(filename, filepath, yaml_filepath, n, bpm_override=None):
     result = analyze_file(filepath, bpm_override)
     if result is not None:
         with open(yaml_filepath, 'w') as outfile:
-            yaml.dump(result, outfile)
+            yaml.dump(result, outfile, Dumper=YAML_DUMPER)
     else:
         print_colorfully(f"Failed to analyze {filepath}", color='red')
 
-def analyze_directory_or_file(path, bpm_override=None, quick=False):
+def analyze_directory_or_file(path, bpm_override=None, quick=False, onset_density='MED', onset_mode='standard'):
     """Handles both directories and single files."""
+    opts = dict(onset_density=onset_density, onset_mode=onset_mode)
     if os.path.isdir(path):
         n = 0
         for filename in sorted(os.listdir(path)):
@@ -766,13 +1014,14 @@ def analyze_directory_or_file(path, bpm_override=None, quick=False):
                 filepath = os.path.join(path, filename)
                 yaml_filepath = filepath + '.yaml'
                 if not os.path.exists(yaml_filepath):
-                    process_audio_file(filepath, yaml_filepath, n, bpm_override, quick)
+                    process_audio_file(filepath, yaml_filepath, n, bpm_override, quick, **opts)
     elif os.path.isfile(path) and path.lower().endswith(('.wav', '.mp3', '.aif', '.aiff')):
-        process_audio_file(path, path + '.yaml', None, bpm_override, quick)
+        process_audio_file(path, path + '.yaml', None, bpm_override, quick, **opts)
     else:
         print_colorfully(f"Error: Path '{path}' is not a valid file or directory.", color='red')
 
-def process_audio_file(filepath, yaml_filepath, n=None, bpm_override=None, quick=False):
+def process_audio_file(filepath, yaml_filepath, n=None, bpm_override=None, quick=False,
+                       onset_density='MED', onset_mode='standard', onset_times=None):
     """Processes a single audio file and saves analysis to YAML."""
     if n:
         print_colorfully(f"\n{n}\t", color='yellow', end='')
@@ -782,7 +1031,8 @@ def process_audio_file(filepath, yaml_filepath, n=None, bpm_override=None, quick
         if quick:
             result = analyze_file_quick(filepath)
         else:
-            result = analyze_file(filepath, bpm_override)
+            result = analyze_file(filepath, bpm_override, onset_density=onset_density,
+                                  onset_mode=onset_mode, onset_times=onset_times)
     except Exception as e:
         # Some files can't be analyzed (e.g. non-finite / overflowing samples
         # that break librosa mid-computation). Skip them with a warning rather
@@ -793,7 +1043,7 @@ def process_audio_file(filepath, yaml_filepath, n=None, bpm_override=None, quick
     if result is not None:
         try:
             with open(yaml_filepath, 'w') as outfile:
-                yaml.dump(result, outfile)
+                yaml.dump(result, outfile, Dumper=YAML_DUMPER)
         except Exception as e:
             print_colorfully(f"\tError saving YAML for {filepath}: {e}", color='red')
     else:
@@ -805,8 +1055,13 @@ def main():
     parser.add_argument('path', type=str, help='Path to a directory or a single audio file')
     parser.add_argument('--bpm', type=float, help='Override the analyzed BPM value')
     parser.add_argument('--quick', action='store_true', help='Quick analysis: compute only RMS')
+    parser.add_argument('--density', choices=ONSET_DENSITIES, default='MED',
+                        help='Onset density: RELAX (sparse) … BUSY (dense)')
+    parser.add_argument('--onset-mode', choices=('standard', 'leveled'), default='standard',
+                        help="'leveled' adds band-leveled detection for gentle attacks (pads, swells)")
     args = parser.parse_args()
-    analyze_directory_or_file(args.path, bpm_override=args.bpm, quick=args.quick)
+    analyze_directory_or_file(args.path, bpm_override=args.bpm, quick=args.quick,
+                              onset_density=args.density, onset_mode=args.onset_mode)
 
 if __name__ == '__main__':
     main()

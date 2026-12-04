@@ -140,6 +140,12 @@ final class EditorKeyboardRouter {
             guard let sel = reg.selection.wrappedValue, sel.upperBound > sel.lowerBound else { return event }
             dispatch(EditorKeyEvent(key: .selectionBoundary, direction: 1, shift: shift, option: option), registration: reg)
             return nil
+        case 33 where !command && !option: // [
+            NotificationCenter.default.post(name: .butterDensityStep, object: -1)
+            return nil
+        case 30 where !command && !option: // ]
+            NotificationCenter.default.post(name: .butterDensityStep, object: 1)
+            return nil
         default:
             return event
         }

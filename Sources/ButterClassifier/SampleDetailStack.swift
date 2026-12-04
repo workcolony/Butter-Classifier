@@ -18,6 +18,8 @@ struct SampleDetailStack: View {
     var onEditsChanged: (String) -> Void
     var onTagsChanged: () -> Void
     var onVocabularyChanged: () -> Void
+    var onRescan: () -> Void = {}
+    var onPreviewButterOnsets: (String) async -> [Double]? = { _ in nil }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -29,7 +31,9 @@ struct SampleDetailStack: View {
                 editorFocused: $editorFocused,
                 selection: $waveformSelection,
                 onFilesChanged: onFilesChanged,
-                onEditsChanged: onEditsChanged
+                onEditsChanged: onEditsChanged,
+                onRescan: onRescan,
+                onPreviewButterOnsets: onPreviewButterOnsets
             )
             Divider()
             SampleTagsEditor(

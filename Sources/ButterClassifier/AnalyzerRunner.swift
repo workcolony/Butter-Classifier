@@ -5,12 +5,16 @@ import Foundation
 /// analyzes files in a few seconds each for the rest of the app session.
 @MainActor
 final class AnalyzerRunner: ObservableObject {
-    struct FileTask {
+    struct FileTask: Sendable {
         let path: String
         let bpmOverride: Double?
         let quick: Bool
         /// Delete an existing YAML first so the file is re-analyzed.
         let force: Bool
+        /// Lite + Butter engine: onsets chosen by SRDP-lite, sent to the Python worker.
+        var liteOnsets: [Double]? = nil
+        /// Onset-tuner preview: the worker returns onsets and writes nothing.
+        var previewID: UUID? = nil
     }
 
     @Published private(set) var isRunning = false
@@ -37,6 +41,13 @@ final class AnalyzerRunner: ObservableObject {
     private var requestedWorkerCount = 0
     private var consecutiveStartupDeaths = 0
     private var fileTimeoutTasks: [Int: Task<Void, Never>] = [:]
+    /// In-app lite jobs still running (Lite engine sidecars or Lite + Butter onset prep).
+    private var liteJobs = 0
+    /// Bumped on cancel so late lite results are ignored.
+    private var liteGeneration = 0
+    private var previewContinuations: [UUID: CheckedContinuation<[Double]?, Never>] = [:]
+    private var liteBatchStart: Date?
+    private var liteBatchFiles = 0
 
     private static let maxConsecutiveStartupDeaths = 3
     private static let fileTimeoutSeconds: UInt64 = 180
@@ -63,9 +74,10 @@ final class AnalyzerRunner: ObservableObject {
         isRunning || preparingRuntime || startingWorkers > 0
     }
 
-    /// Pre-start workers so the first analyze batch doesn't wait on library imports.
+    /// Pre-start one worker so a single-file analyze doesn't wait on library imports.
+    /// More workers start only when a batch needs them.
     func warmUp() {
-        ensureWorkers(count: maxWorkers)
+        ensureWorkers(count: 1)
     }
 
     func enqueue(files: [FileTask]) {
@@ -81,13 +93,45 @@ final class AnalyzerRunner: ObservableObject {
         let work = files.filter { $0.force || !fm.fileExists(atPath: $0.path + ".yaml") }
         guard !work.isEmpty else { return }
 
-        pending.append(contentsOf: work)
         totalInBatch += work.count
         isRunning = true
+        let full = work.filter { !$0.quick }
+        pending.append(contentsOf: work.filter(\.quick))
+        let density = AnalysisSettings.onsetDensity
+        switch AnalysisSettings.engine {
+        case .butter:
+            pending.append(contentsOf: full)
+        case .lite:
+            runLite(full, writesSidecar: true) { task in
+                try LiteAnalyzer.writeSidecar(path: task.path, density: density)
+                return task
+            }
+        case .liteButter:
+            runLite(full, writesSidecar: false) { task in
+                var prepared = task
+                prepared.liteOnsets = try LiteAnalyzer.onsets(path: task.path, density: density)
+                return prepared
+            }
+        }
         pump()
     }
 
+    /// Butter onsets for `path` with the current scan mode and density, without writing a
+    /// sidecar. Jumps the queue so the tuner stays responsive during a batch.
+    func previewOnsets(path: String) async -> [Double]? {
+        await withCheckedContinuation { continuation in
+            let id = UUID()
+            previewContinuations[id] = continuation
+            pending.insert(FileTask(path: path, bpmOverride: nil, quick: false, force: false, previewID: id), at: 0)
+            pump()
+        }
+    }
+
     func cancelAll() {
+        for continuation in previewContinuations.values { continuation.resume(returning: nil) }
+        previewContinuations.removeAll()
+        liteGeneration += 1
+        liteJobs = 0
         pending.removeAll()
         cancelAllTimeouts()
         for worker in workers {
@@ -98,6 +142,66 @@ final class AnalyzerRunner: ObservableObject {
         finishBatchIfIdle()
         updateCounts()
         ensureWorkers(count: 1)
+    }
+
+    // MARK: - In-app lite analysis
+
+    /// Runs `job` for each task off the main actor, one per core. The Lite engine's
+    /// job writes the sidecar (the file is then done); Lite + Butter's job returns the
+    /// task with lite onsets attached, which then goes to a Python worker.
+    private func runLite(_ tasks: [FileTask], writesSidecar: Bool,
+                         job: @escaping @Sendable (FileTask) throws -> FileTask) {
+        guard !tasks.isEmpty else { return }
+        if liteJobs == 0 {
+            liteBatchStart = Date()
+            liteBatchFiles = 0
+        }
+        liteBatchFiles += tasks.count
+        liteJobs += tasks.count
+        let generation = liteGeneration
+        let limit = max(1, ProcessInfo.processInfo.activeProcessorCount)
+        Task.detached(priority: .userInitiated) { [weak self] in
+            await withTaskGroup(of: (FileTask, Result<FileTask, Error>).self) { group in
+                var next = 0
+                func addNext() {
+                    let task = tasks[next]
+                    next += 1
+                    group.addTask { (task, Result { try job(task) }) }
+                }
+                while next < min(limit, tasks.count) { addNext() }
+                for await (task, result) in group {
+                    await self?.liteFinished(task, result: result, writesSidecar: writesSidecar,
+                                             generation: generation)
+                    if next < tasks.count { addNext() }
+                }
+            }
+        }
+    }
+
+    private func liteFinished(_ task: FileTask, result: Result<FileTask, Error>,
+                              writesSidecar: Bool, generation: Int) {
+        guard generation == liteGeneration else { return }
+        liteJobs -= 1
+        let name = (task.path as NSString).lastPathComponent
+        switch (writesSidecar, result) {
+        case (true, .success):
+            completedInBatch += 1
+            onFileFinished?(task.path)
+        case (true, .failure(let error)):
+            appendLog("[lite] ERROR: \(name): \(error.localizedDescription)\n")
+            completedInBatch += 1
+        case (false, .success(let prepared)):
+            pending.append(prepared)
+        case (false, .failure(let error)):
+            appendLog("[lite] \(name): \(error.localizedDescription); using Butter onsets\n")
+            pending.append(task)
+        }
+        if liteJobs == 0, let start = liteBatchStart {
+            appendLog(String(format: "[lite] %d files in %.2fs\n", liteBatchFiles, Date().timeIntervalSince(start)))
+            liteBatchStart = nil
+        }
+        updateCounts()
+        pump()
     }
 
     // MARK: - Pool management
@@ -138,6 +242,8 @@ final class AnalyzerRunner: ObservableObject {
                 self.preparingRuntime = false
                 guard let resolved else {
                     self.runtimeMissing = true
+                    for continuation in self.previewContinuations.values { continuation.resume(returning: nil) }
+                    self.previewContinuations.removeAll()
                     self.pending.removeAll()
                     self.finishBatchIfIdle()
                     return
@@ -160,7 +266,12 @@ final class AnalyzerRunner: ObservableObject {
         proc.arguments = [runtime.workerURL.path]
         var env = ProcessInfo.processInfo.environment
         env["PYTHONUNBUFFERED"] = "1"
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        // Bytecode and numba JIT caches live outside the signed bundle; without them every
+        // worker recompiles librosa/scipy and re-JITs numba (~3× slower first file).
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("ButterClassifier")
+        env["PYTHONPYCACHEPREFIX"] = caches.appendingPathComponent("pycache").path
+        env["NUMBA_CACHE_DIR"] = caches.appendingPathComponent("numba").path
         proc.environment = env
 
         let stdinPipe = Pipe()
@@ -246,6 +357,13 @@ final class AnalyzerRunner: ObservableObject {
     private func assign(_ task: FileTask, to worker: Worker) {
         var request: [String: Any] = ["path": task.path, "force": task.force, "quick": task.quick]
         if let bpm = task.bpmOverride { request["bpm"] = bpm }
+        request["density"] = AnalysisSettings.onsetDensity.rawValue
+        request["onset_mode"] = AnalysisSettings.onsetMode.rawValue
+        if let onsets = task.liteOnsets {
+            request["onsets"] = onsets
+            request["onset_mode"] = "lite"
+        }
+        if task.previewID != nil { request["onsets_only"] = true }
         guard let data = try? JSONSerialization.data(withJSONObject: request),
               var line = String(data: data, encoding: .utf8) else { return }
         line += "\n"
@@ -287,7 +405,7 @@ final class AnalyzerRunner: ObservableObject {
     }
 
     private func finishBatchIfIdle() {
-        if pending.isEmpty && workers.allSatisfy({ $0.currentTask == nil }) {
+        if pending.isEmpty && liteJobs == 0 && workers.allSatisfy({ $0.currentTask == nil }) {
             isRunning = false
         }
     }
@@ -309,9 +427,6 @@ final class AnalyzerRunner: ObservableObject {
             consecutiveStartupDeaths = 0
             appendLog("[worker \(worker.id)] ready\n")
             updateCounts()
-            if workers.count < maxWorkers {
-                ensureWorkers(count: min(maxWorkers, workers.count + 1))
-            }
             pump()
             return
         }
@@ -319,8 +434,15 @@ final class AnalyzerRunner: ObservableObject {
             cancelTimeout(for: worker.id)
             let payload = line.dropFirst("<<<BC_DONE>>>".count)
             var finishedPath = worker.currentTask?.path
-            if let data = payload.data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let parsed = payload.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            if let id = worker.currentTask?.previewID {
+                worker.currentTask = nil
+                previewContinuations.removeValue(forKey: id)?.resume(returning: parsed?["onsets"] as? [Double])
+                updateCounts()
+                pump()
+                return
+            }
+            if let obj = parsed {
                 if let p = obj["path"] as? String { finishedPath = p }
                 if let err = obj["error"] as? String {
                     appendLog("[worker \(worker.id)] ERROR: \(err)\n")
@@ -358,7 +480,8 @@ final class AnalyzerRunner: ObservableObject {
         readyWorkers = workers.filter(\.ready).count
         startingWorkers = workers.count - readyWorkers
         activeFileNames = workers.compactMap { w in
-            w.currentTask.map { ($0.path as NSString).lastPathComponent }
+            guard let task = w.currentTask, task.previewID == nil else { return nil }
+            return (task.path as NSString).lastPathComponent
         }
         if pending.isEmpty && activeFileNames.isEmpty {
             finishBatchIfIdle()

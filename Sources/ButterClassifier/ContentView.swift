@@ -25,6 +25,8 @@ struct ContentView: View {
     @State private var debouncedSearchText = ""
     @State private var sortOrder = [KeyPathComparator(\SampleFileRow.name)]
     @State private var listRows: [SampleFileRow] = []
+    @State private var pendingAnalyzedPaths: Set<String> = []
+    @State private var analyzedRefreshTask: Task<Void, Never>?
     @State private var sampleLookup: [PersistentIdentifier: SampleFile] = [:]
     @State private var folderScopedCount = 0
     @State private var listRebuildTask: Task<Void, Never>?
@@ -45,17 +47,19 @@ struct ContentView: View {
     @State private var isLibraryBusy = false
     @State private var waveformPrecomputeProgress: (completed: Int, total: Int, name: String)?
     @State private var waveformPrecomputeTask: Task<Void, Never>?
-    @State private var bpmOverrideText = ""
+    @State private var showFixedBpmSheet = false
     @State private var editorFocused = false
     @State private var keyboardRouter = EditorKeyboardRouter()
     @AppStorage("parallelWorkers") private var parallelWorkers = 0
+    @AppStorage(AnalysisSettings.engineKey) private var analysisEngine = AnalysisSettings.Engine.butter.rawValue
+    @AppStorage(AnalysisSettings.onsetModeKey) private var onsetMode = AnalysisSettings.OnsetMode.standard.rawValue
+    @AppStorage(AnalysisSettings.onsetDensityKey) private var onsetDensity = AnalysisSettings.OnsetDensity.med.rawValue
     @AppStorage("playbackVolume") private var playbackVolume = 1.0
     @AppStorage("resumeFromStopPosition") private var resumeFromStopPosition = false
     @AppStorage("showLibrarySidebar") private var showLibrarySidebar = true
     @AppStorage("sidebarColumnWidth") private var storedSidebarColumnWidth = 220.0
     @AppStorage("procColumnWidth") private var storedProcColumnWidth = 520.0
 
-    private var safeMaxParallel: Int { AnalysisSettings.safeMaxParallelWorkers }
 
     private var selectedSamples: [SampleFile] {
         selectedSampleIDs.compactMap { sampleLookup[$0] }
@@ -163,6 +167,27 @@ struct ContentView: View {
         }
     }
 
+    /// One `listRows` assignment for many samples, so the table diffs once.
+    private func patchListRows(for batch: [SampleFile]) {
+        guard !batch.isEmpty else { return }
+        let query = debouncedSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let indexByID = Dictionary(listRows.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var rows = listRows
+        var missing = false
+        for sample in batch {
+            sampleLookup[sample.persistentModelID] = sample
+            if let folder = selectedFolderPath, sample.watchedFolderPath != folder { continue }
+            if !query.isEmpty, !sample.name.localizedCaseInsensitiveContains(query) { continue }
+            if let index = indexByID[sample.persistentModelID] {
+                rows[index] = SampleFileRow(sample)
+            } else {
+                missing = true
+            }
+        }
+        listRows = rows
+        if missing { scheduleListRebuild() }
+    }
+
     private func notifyTagsChanged() {
         tagsCatalogRevision += 1
         if selectedSamples.count > 1 {
@@ -211,11 +236,33 @@ struct ContentView: View {
             .onChange(of: showLog) { updateEditorKeyboardRouting() }
             .onChange(of: showTagZones) { updateEditorKeyboardRouting() }
             .onChange(of: showProc) { updateEditorKeyboardRouting() }
+            .onReceive(NotificationCenter.default.publisher(for: .butterAnalyzeSelected)) { _ in
+                guard !selectedSamples.isEmpty else { return }
+                enqueueSamples(selectedSamples, force: false)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .butterReanalyzeSelected)) { _ in
+                guard !selectedSamples.isEmpty else { return }
+                enqueueSamples(selectedSamples, force: true)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .butterDensityStep)) { note in
+                let step = (note.object as? Int) ?? 0
+                guard step != 0 else { return }
+                let cases = AnalysisSettings.OnsetDensity.allCases
+                let current = AnalysisSettings.OnsetDensity(rawValue: onsetDensity) ?? .med
+                guard let index = cases.firstIndex(of: current) else { return }
+                let next = min(max(0, index + step), cases.count - 1)
+                onsetDensity = cases[next].rawValue
+            }
     }
 
     private var contentWithSheets: some View {
         navigationSplitView
             .sheet(isPresented: $showLog) { logSheet }
+            .sheet(isPresented: $showFixedBpmSheet) {
+                FixedBpmSheet(fileCount: selectedSamples.count) { bpm, force in
+                    enqueueSamples(selectedSamples, force: force, bpm: bpm)
+                }
+            }
             .sheet(isPresented: $showLibrary) {
                 LibraryFinderView(
                     player: player,
@@ -397,7 +444,9 @@ struct ContentView: View {
                     onFilesChanged: { rescan() },
                     onEditsChanged: { refreshEditsForSample(path: $0) },
                     onTagsChanged: { notifyTagsChanged() },
-                    onVocabularyChanged: { refreshTagCatalogLight() }
+                    onVocabularyChanged: { refreshTagCatalogLight() },
+                    onRescan: { enqueueSamples([sample], force: true) },
+                    onPreviewButterOnsets: { await runner.previewOnsets(path: $0) }
                 )
             }
             tableSection
@@ -642,12 +691,12 @@ struct ContentView: View {
         }
         refreshTagCatalog()
         rebuildListRows()
+        // One worker warms in its own process while the library scans.
+        runner.warmUp()
         Task {
             migrateHeavySampleFieldsIfNeeded()
             rebuildListRows()
             await rescanAsync()
-            // Warm analyzer workers after library settle so imports don't fight scan/hydrate.
-            runner.warmUp()
         }
     }
 
@@ -744,8 +793,8 @@ struct ContentView: View {
 
     private var mainCommandBar: some View {
         FlowLayout(spacing: 8, rowSpacing: 8) {
-            navigationCommands.toolbarCluster()
-            analysisCommands.toolbarCluster()
+            viewSwitchCommands.toolbarCluster()
+            actionCommands.toolbarCluster()
             PlaybackOutputControls(player: player, playbackVolume: $playbackVolume)
                 .toolbarCluster()
         }
@@ -755,7 +804,8 @@ struct ContentView: View {
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
-    private var navigationCommands: some View {
+    /// View switches: Folders / Library / Tag Zones / PROC / Log — kept apart from Analyze actions.
+    private var viewSwitchCommands: some View {
         HStack(spacing: 8) {
             Button {
                 showLibrarySidebar.toggle()
@@ -763,6 +813,7 @@ struct ContentView: View {
                 Label("Folders", systemImage: "sidebar.left")
             }
             .help(showLibrarySidebar ? "Hide library folder list" : "Show library folder list")
+            .accessibilityLabel(showLibrarySidebar ? "Hide folders" : "Show folders")
             .symbolVariant(showLibrarySidebar ? .fill : .none)
 
             Button {
@@ -771,6 +822,7 @@ struct ContentView: View {
                 Label("Library", systemImage: "square.grid.3x1.folder.badge.plus")
             }
             .help("Open the sample finder (LUP-style library)")
+            .accessibilityLabel("Open library finder")
             .disabled(samples.isEmpty)
 
             Button {
@@ -779,6 +831,7 @@ struct ContentView: View {
                 Label("Tag Zones", systemImage: "rectangle.split.3x1")
             }
             .help("Edit global tag zone presets")
+            .accessibilityLabel("Edit tag zones")
 
             Button {
                 showProc.toggle()
@@ -786,12 +839,22 @@ struct ContentView: View {
                 Label("PROC", systemImage: "wand.and.stars")
             }
             .help("Audio processing shell (preview → commit)")
+            .accessibilityLabel(showProc ? "Hide processing shell" : "Show processing shell")
             .disabled(playbackSample == nil)
             .symbolVariant(showProc ? .fill : .none)
+
+            Button {
+                showLog.toggle()
+            } label: {
+                Label("Log", systemImage: "terminal")
+            }
+            .help("Show analyzer output")
+            .accessibilityLabel(showLog ? "Hide analyzer log" : "Show analyzer log")
+            .symbolVariant(showLog ? .fill : .none)
         }
     }
 
-    private var analysisCommands: some View {
+    private var actionCommands: some View {
         HStack(spacing: 8) {
             Button {
                 rescan()
@@ -799,27 +862,55 @@ struct ContentView: View {
                 Label("Rescan", systemImage: "arrow.clockwise")
             }
             .help("Rescan watched folders")
+            .accessibilityLabel("Rescan watched folders")
+
+            analyzeSplitButton
+
+            if runner.isRunning || waveformPrecomputeTask != nil {
+                Button {
+                    runner.cancelAll()
+                    cancelWaveformPrecompute()
+                } label: {
+                    Label("Stop", systemImage: "stop.circle")
+                }
+                .help(runner.isRunning ? "Cancel analysis" : "Cancel waveform / spectrogram caching")
+                .accessibilityLabel("Stop analysis")
+            }
+        }
+    }
+
+    /// Primary Analyze click runs the selection; chevron menu holds batch actions + settings.
+    private var analyzeSplitButton: some View {
+        HStack(spacing: 0) {
+            Button {
+                enqueueSamples(selectedSamples, force: false)
+            } label: {
+                Label("Analyze", systemImage: "waveform.badge.magnifyingglass")
+            }
+            .disabled(selectedSamples.isEmpty)
+            .help("Analyze selected — \(analysisSummary). Skips files that already have a YAML. ⌘R")
+            .accessibilityLabel("Analyze selected")
 
             Menu {
                 let count = selectedSamples.count
-                Button(count <= 1 ? "Analyze Selected" : "Analyze Selected (\(count))") {
+                Button("Analyze Selected\(count > 1 ? " (\(count))" : "") — \(analysisSummary)") {
                     enqueueSamples(selectedSamples, force: false)
                 }
                 .disabled(count == 0)
 
-                Button(count <= 1 ? "Re-analyze Selected" : "Re-analyze Selected (\(count))") {
+                Button("Re-analyze Selected\(count > 1 ? " (\(count))" : "") — \(analysisSummary)") {
                     enqueueSamples(selectedSamples, force: true)
                 }
                 .disabled(count == 0)
 
-                Button("Analyze Current Folder") {
+                Button("Analyze Current Folder — \(analysisSummary)") {
                     if let folder = selectedFolderPath {
                         enqueueUnanalyzed(inWatchedFolder: folder)
                     }
                 }
                 .disabled(selectedFolderPath == nil)
 
-                Button("Analyze All Unanalyzed") {
+                Button("Analyze All Unanalyzed — \(analysisSummary)") {
                     enqueueUnanalyzed(inWatchedFolder: nil)
                 }
                 .disabled(folders.isEmpty)
@@ -841,42 +932,36 @@ struct ContentView: View {
 
                 Divider()
 
-                Picker("Files in Parallel (max \(safeMaxParallel))", selection: $parallelWorkers) {
-                    ForEach(AnalysisSettings.parallelWorkerOptions(), id: \.self) { n in
-                        Text("\(n)").tag(n)
-                    }
+                Button("Analyze Selected at Fixed BPM…") {
+                    showFixedBpmSheet = true
                 }
-                .pickerStyle(.menu)
+                .disabled(selectedSamples.isEmpty)
 
-                Divider()
-
-                TextField("BPM override (optional)", text: $bpmOverrideText)
-            } label: {
-                Label("Analyze", systemImage: "waveform.badge.magnifyingglass")
-            }
-            .help("Run the analyzer (skips files that already have a YAML)")
-
-            Button {
-                showLog.toggle()
-            } label: {
-                Label("Log", systemImage: "terminal")
-            }
-            .help("Show analyzer output")
-
-            if runner.isRunning || waveformPrecomputeTask != nil {
-                Button {
-                    runner.cancelAll()
-                    cancelWaveformPrecompute()
-                } label: {
-                    Label("Stop", systemImage: "stop.circle")
+                SettingsLink {
+                    Text("Analysis Settings…")
                 }
-                .help(runner.isRunning ? "Cancel analysis" : "Cancel waveform / spectrogram caching")
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.caption.weight(.semibold))
+                    .frame(minWidth: 18, minHeight: 18)
+                    .contentShape(Rectangle())
             }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .help("More analyze actions — \(analysisSummary)")
+            .accessibilityLabel("Analyze menu")
         }
+        .buttonStyle(.bordered)
     }
 
-    private var bpmOverride: Double? {
-        Double(bpmOverrideText.trimmingCharacters(in: .whitespaces))
+    /// Current analysis settings for menu labels, e.g. "Lite · Med". Reads the stored
+    /// settings so the labels update when Settings or the onset tuner changes them.
+    private var analysisSummary: String {
+        let engine = AnalysisSettings.Engine(rawValue: analysisEngine) ?? .butter
+        var parts = [engine.shortLabel]
+        if engine == .butter && onsetMode == AnalysisSettings.OnsetMode.leveled.rawValue { parts.append("Leveled") }
+        parts.append((AnalysisSettings.OnsetDensity(rawValue: onsetDensity) ?? .med).label)
+        return parts.joined(separator: " · ")
     }
 
     /// Sensible worker-count choices up to the safe maximum.
@@ -898,13 +983,29 @@ struct ContentView: View {
         player.resumeFromStopPosition = resumeFromStopPosition
     }
 
-    private func enqueueSamples(_ samples: [SampleFile], force: Bool) {
+    private func enqueueSamples(_ samples: [SampleFile], force: Bool, bpm: Double? = nil) {
+        // Edited onsets always override analysis onsets, so a forced re-analyze would
+        // otherwise never show its new onsets. Loop, BPM and key edits are kept.
+        if force && AnalysisSettings.reanalyzeReplacesEditedOnsets {
+            var cleared: [SampleFile] = []
+            for sample in samples {
+                var edits = EditSidecar.load(fromAudioPath: sample.path)
+                guard edits.onsetTimes != nil else { continue }
+                edits.onsetTimes = nil
+                try? EditSidecar.save(edits, audioPath: sample.path)
+                if LibraryScanner.refreshEdits(for: sample) { cleared.append(sample) }
+            }
+            if !cleared.isEmpty {
+                try? context.save()
+                patchListRows(for: cleared)
+            }
+        }
         let files = samples
             .sorted { $0.path < $1.path }
             .map {
                 AnalyzerRunner.FileTask(
                     path: $0.path,
-                    bpmOverride: bpmOverride ?? $0.editBpmOverride,
+                    bpmOverride: bpm ?? $0.editBpmOverride,
                     quick: false,
                     force: force
                 )
@@ -919,7 +1020,7 @@ struct ContentView: View {
             .map {
                 AnalyzerRunner.FileTask(
                     path: $0.path,
-                    bpmOverride: bpmOverride ?? $0.editBpmOverride,
+                    bpmOverride: $0.editBpmOverride,
                     quick: false,
                     force: false
                 )
@@ -969,17 +1070,36 @@ struct ContentView: View {
     }
 
     /// Refresh a single sample's cached metrics after its YAML was written.
+    /// Finished files are refreshed in batches: per-file saves and table updates made
+    /// fast engines (Lite) wait on the main thread far longer than the analysis itself.
     private func refreshAnalyzedFile(path: String) {
-        Task { @MainActor in
-            guard let sample = samples.first(where: { $0.path == path }) else {
-                await rescanAsync()
-                return
+        pendingAnalyzedPaths.insert(path)
+        guard analyzedRefreshTask == nil else { return }
+        analyzedRefreshTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            let paths = pendingAnalyzedPaths
+            pendingAnalyzedPaths.removeAll()
+            analyzedRefreshTask = nil
+            await refreshAnalyzedFiles(paths)
+        }
+    }
+
+    private func refreshAnalyzedFiles(_ paths: Set<String>) async {
+        let byPath = Dictionary(samples.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+        let batch = paths.compactMap { byPath[$0] }
+        await withTaskGroup(of: Void.self) { group in
+            for sample in batch {
+                group.addTask { @MainActor in _ = await LibraryScanner.refreshAnalysis(for: sample) }
             }
-            _ = await LibraryScanner.refreshAnalysis(for: sample)
+        }
+        for sample in batch {
             LibraryScanner.refreshTags(for: sample)
             LibraryScanner.refreshEdits(for: sample)
-            try? context.save()
-            patchListRow(for: sample)
+        }
+        try? context.save()
+        patchListRows(for: batch)
+        if batch.count < paths.count {
+            await rescanAsync()
         }
     }
 
@@ -1108,5 +1228,47 @@ private extension ToolbarContent {
         } else {
             self
         }
+    }
+}
+
+/// One-off BPM for a batch (e.g. a pack whose loops are all 120 BPM): an action, not a
+/// stored setting, so it can't silently apply to later analyses.
+private struct FixedBpmSheet: View {
+    let fileCount: Int
+    var onAnalyze: (Double, Bool) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var bpmText = ""
+    @State private var reanalyze = true
+
+    private var bpm: Double? {
+        Double(bpmText.trimmingCharacters(in: .whitespaces)).flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Analyze \(fileCount) file\(fileCount == 1 ? "" : "s") at a fixed BPM")
+                .font(.headline)
+            TextField("BPM", text: $bpmText)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 120)
+                .onSubmit(analyze)
+            Toggle("Re-analyze files that already have a sidecar", isOn: $reanalyze)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Analyze", action: analyze)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(bpm == nil)
+            }
+        }
+        .padding(20)
+        .frame(width: 360)
+    }
+
+    private func analyze() {
+        guard let bpm else { return }
+        onAnalyze(bpm, reanalyze)
+        dismiss()
     }
 }

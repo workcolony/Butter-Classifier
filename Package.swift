@@ -8,9 +8,13 @@ let package = Package(
         .package(url: "https://github.com/jpsim/Yams.git", from: "5.0.0")
     ],
     targets: [
+        .target(
+            name: "ButterLite",
+            path: "Sources/ButterLite"
+        ),
         .executableTarget(
             name: "ButterClassifier",
-            dependencies: ["Yams"],
+            dependencies: ["Yams", "ButterLite"],
             path: "Sources/ButterClassifier",
             resources: [
                 .copy("Resources/AppIcon.icns"),

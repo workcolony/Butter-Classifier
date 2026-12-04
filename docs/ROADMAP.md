@@ -2,7 +2,7 @@
 
 Living backlog of planned work. Phases 1–6 are complete; see [`LUP-ADAPTATION-PLAN.md`](LUP-ADAPTATION-PLAN.md) for shipped history.
 
-Last updated: 2026-07-23 (17 items; #13 Mel STFT v1 shipped)
+Last updated: 2026-12-03 (19 items; added #18 stem separation, #19 alternate analysis engine)
 
 ---
 
@@ -12,23 +12,26 @@ Last updated: 2026-07-23 (17 items; #13 Mel STFT v1 shipped)
 flowchart TD
     A[12 Tag layout bug] --> B[8–11 Tempo/key + FX UI]
     B --> C[1 Zero-crossing snap]
-    C --> D[2 Tag suggestions L1+L2]
+    C --> L[19 Onset fix + alt engine]
+    L --> D[2 Tag suggestions L1+L2]
     D --> E[3 Library Phase A]
     E --> F[13 Spectrogram v1]
     F --> G[4 Script editor]
     G --> H[5 pygmu worker]
     H --> I[14 MIDI keyboard]
-    I --> J[17 MuScriptor transcription]
+    I --> K[18 Stem separation]
+    K --> J[17 MuScriptor transcription]
 ```
 
 | Priority | # | Item | Effort |
 |----------|---|------|--------|
 | Now | 12 | Tag controls alignment bug | ~15 min |
-| Next | 8–11 | Tempo/key display + FX coupling + text entry | ~2–3 days |
+| Next | 8–11 | Tempo/key + FX coupling *(implemented 2026-12-03, uncommitted)* | done |
 | Soon | 1 | Zero-crossing snap | ~1–2 days |
+| Soon | 19 | Lite engine + Timbre/Pitch Glass shipped; hybrid refine still open | ~1–2 days left |
 | Then | 2 | Tag suggestions (instrument + genre) | ~1 week |
 | Medium | 3, 7, 13, 15, 16 | Library feel, add-folder verify, spectrogram, stereo overlay, Get Info | varies |
-| Later | 4, 5, 6, 14, 17 | Script editor, pygmu, Tag Zones, MIDI keyboard, audio→MIDI transcription | larger |
+| Later | 4, 5, 6, 14, 17, 18 | Script editor, pygmu, Tag Zones, MIDI keyboard, audio→MIDI transcription, stem separation | larger |
 
 ---
 
@@ -155,44 +158,31 @@ flowchart TD
 
 ---
 
-## 8–11. Tempo, key, and playback FX coupling
+## 8–11. Tempo, key, and playback FX coupling *(implemented 2026-12-03, uncommitted)*
 
 Grouped workstream — items 8–11 belong together.
 
 ### 8. Display native tempo & key
 
-**Current state:** BPM from analysis (`sample.bpm`); key is manual-only (`editKeyOverride`). Analyzer doesn't emit detected key yet, though chroma is computed.
-
-**Approach:**
-- Show BPM and Key in detail header always (when analyzed).
-- Add `key_est` to `audio_analyzer.py` (dominant pitch class from chroma_cens → e.g. `"Am"`, `"F#"`).
-- Store on `SampleFile` like BPM.
+Analyzer writes `key_est` from mean `chroma_cens` (dominant PC + minor/major third heuristic). Hydrated onto `SampleFile.keyEst`. Header shows BPM and Key whenever analyzed; edit overrides still win for classification.
 
 ### 9. Preview adjusted tempo/key from speed & pitch
 
-Live computed values next to native when FX ≠ 1×:
-- `effective BPM = nativeBpm × playbackRate`
-- `effective Key = transpose(nativeKey, semitones(log₂(pitch) × 12))`
-- Display as `128 → 192 BPM` or `Am → Cm`
+Header shows `native → effective` while playback rate/pitch ≠ 1× (`MusicalTranspose`).
 
 ### 10. Bidirectional tempo/key override ↔ speed/pitch
 
-Editable target fields; on commit, back-solve:
-- `speed = targetBpm / nativeBpm`
-- `pitch = 2^((targetSemitones − nativeSemitones) / 12)`
-- When linked (🔗), adjust both for tape-style shifts.
+BPM/Key fields commit via Return: save overrides and back-solve rate/pitch from native. Linked 🔗 keeps tape-style lock. Fields follow FX while rate/pitch ≠ 1×.
 
 ### 11. Text entry for speed & pitch
 
-**Current state:** `PlaybackSpeedSlider` only — read-only `1.5×` label beside each slider.
+`PlaybackRateField` beside each slider parses `1.5` / `1.5×` / `150%` (clamp 0.25–4×). Option-click slider still resets.
 
-**Approach:** Replace label with small `TextField`. Parse `"1.5"`, `"1.5×"`, `"150%"` → clamp 0.25–4×. Keep Option-click on slider handle to reset.
-
-**Key files:** `DetailPane.swift`, `PlaybackSpeedSlider.swift`, `AudioPlayer.swift`, `audio_analyzer.py`, `Models.swift`.
+**Key files:** `DetailPane.swift`, `PlaybackSpeedSlider.swift`, `MusicalTranspose.swift`, `AudioPlayer.swift`, `audio_analyzer.py`, `Models.swift`, `AnalysisResult.swift`, `LibraryScanner.swift`.
 
 ---
 
-## 12. Tag controls alignment bug
+## 12. Tag controls alignment bug *(fixed 2026-12-03, uncommitted)*
 
 **Symptom:** When a file has no tags, the "add tags" field and Add/Pick/Suggest buttons appear on the left. With tags present, they appear on the right. They should always stay on the right.
 
@@ -374,6 +364,192 @@ Decoder patches in `muscriptor/events.py` — without them, first notes at 5 s c
 
 ---
 
+## 18. Stem separation
+
+**What:** Split a sample into stems (drums, bass, vocals, other — and with larger models guitar, piano, or dozens of instrument groups), written as new WAVs next to the source. Runs locally; no audio leaves the machine.
+
+**Why:** Turns full mixes and dense loops into usable material (drum-only loops, acapellas, "everything but vocals"). Stems also give tag suggestions (#2) a strong signal — per-stem energy says whether a file is drums, has vocals, is bass-heavy — and give transcription (#17) cleaner input per instrument.
+
+**Inspiration:** [INTERSECT](https://github.com/tucktuckg00se/INTERSECT) ships this in a sampler plugin ([stem separation docs](https://tucktuckg00se.github.io/INTERSECT/stem-separation/)). INTERSECT itself is GPL-3 / JUCE C++, so **no code reuse** — we borrow the workflow and the (MIT-licensed) models only.
+
+### Candidate models (all MIT per INTERSECT's docs; verify on adoption)
+
+| Model | Stems | Download | RAM | CPU time (3-min song, 12-core) |
+|-------|-------|----------|-----|--------------------------------|
+| SCNet (starrytong), 8-bit | 4: drums, bass, other, vocals | 13 MB | 3 GB | ~2 min |
+| Mini-BS-RoFormer V2.5 (HiDolen) | 4 | 97 MB | 5 GB | ~3 min |
+| BS-RoFormer SW (jarredou) | 6: + guitar, piano | 739 MB | 6 GB | ~11 min |
+| MVSep Mega 53 (ZFTurbo) | 53 instruments, grouped; stems overlap | ~1.4 GB | 9 GB | ~15 min |
+
+**Recommendation:** Bundle SCNet (tiny, fast enough on CPU, covers the common 4-stem case). Offer larger models as optional downloads with checksum verification, like INTERSECT does. Samples are usually short, so even the big models are seconds-to-minutes per file, not per song.
+
+### Output modes
+
+| Mode | Result |
+|------|--------|
+| Separate | One WAV per selected stem |
+| Combine | Selected stems summed into one WAV ("no vocals", "drums + bass") |
+
+Output folder: `<name>_stems/` beside the source (mirrors `<name>_slices/`), files named `<name>.<stem>.wav`. Each stem gets a `_stems.yaml` provenance record (`source`, `model`, `stem`) so the library can group stems under their parent and new stems inherit the parent's edits (BPM override, loop, key).
+
+### Approach
+
+1. **Runtime choice** — Python worker using ONNX Runtime (CoreML execution provider on Apple Silicon) fits the existing `Runtime/` + persistent worker pool. Native Swift via ONNX Runtime's C API or Core ML conversion is an option later if worker latency hurts.
+2. **`separator_worker.py`** beside `audio_analyzer.py`; same request/response IPC as analysis workers. Separate pool or a dedicated single worker — models are RAM-heavy, so **don't** run one per core; cap by available RAM.
+3. **`StemRunner`** (mirror `AnalyzerRunner`) — queue, progress in bottom status bar, cancel; batch over selection/folder.
+4. **UI** — Detail pane / context menu "Separate Stems…" sheet: model picker (installed / download), stem checklist, mode, output folder.
+5. **Library** — new stems indexed automatically; file table shows them nested or badged with their parent; optional auto-analyze of new stems.
+6. **Tag feedback (later)** — per-stem RMS ratios written to the source's YAML (`stem_energy: {drums: 0.62, vocals: 0.03, …}`) and consumed by `TagSuggester`.
+
+### Packaging notes
+
+- ONNX Runtime + numpy only for SCNet; no PyTorch needed if models are pre-exported to ONNX.
+- ONNX Runtime 1.24 dropped x86_64 macOS — **Apple Silicon only** unless we pin an older runtime.
+- Model downloads live in `~/Library/Application Support/ButterClassifier/models/`, not the app bundle.
+
+**Effort:** Phase A (worker + SCNet + Separate/Combine + sheet) ~3–5 days; optional model downloads ~1–2 days; stem-energy tag hints ~1 day after #2 Layer 2.
+
+**Key files:** new `python/analyzer/separator_worker.py`, `StemRunner.swift`, `StemSeparationSheet.swift`; `AnalyzerRuntime.swift`, `LibraryScanner.swift`, `DetailPane.swift`, `SampleFileTableView.swift`, `python/build_runtime.sh`.
+
+**Depends on:** Nothing hard; shares worker/runtime infrastructure with analysis. Pairs well with #2 (tag suggestions) and #17 (transcription input).
+
+---
+
+## 19. Alternate analysis engine (SRDP-lite) — selectable
+
+**What:** Let the user pick which engine writes `sample.wav.yaml`: the current Python **Butter** analyzer, the **SRDP-lite** engine from the Serendipity SSP project (`serendipity-ssp/core/LiteAnalysis.cpp`), or a **Hybrid** that keeps Butter's full feature set but takes onsets and display series from lite.
+
+**Why:** Lite sidecars made on the SSP have looked better in some cases — tighter onsets and more shading in Glass/Ribbon views. A first A/B (2026-12-03, `100MPC01.wav`, 3 s MPC drum loop, 11 hits) confirms both and points at causes in `audio_analyzer.py`:
+
+| | Butter | SRDP-lite |
+|---|---|---|
+| Onset error vs measured attack (sample envelope, 20% of local peak) | **−20.5 ms mean**, range −31 … −9 ms (sawtooth) | **+0.3 ms mean**, ±5 ms |
+| Feature frame hop | 1024 @ 22050 Hz = **46 ms** (65 frames) | 720 @ 48 kHz = **15 ms** (200 frames) |
+| `chroma_smooth` variation (lightness std) | **0.000** — flat on drums | 0.181 |
+| BPM | 117.5 | 118.7 (true ≈ 117.6 from onset spacing) |
+| Run time | ~4 s warm (~100 s cold incl. imports) | ~0.1 s, no Python |
+
+**Likely causes (Butter side):**
+1. **Onset quantization.** `librosa.load` resamples to 22050 Hz, but Essentia `OnsetRate` assumes 44.1 kHz (hop 512). Times are rescaled ×2 afterwards, so onsets land on a **23.2 ms grid** — the sawtooth in the error column.
+2. **Early bias.** On top of the grid, onsets sit ~20 ms before the attack (frame-start reporting; the `+0.005` fudge is too small and gets doubled by the rescale). Slices and loop braces start in pre-transient silence.
+3. **Coarse series.** RMS / centroid / chroma frames are 46 ms; `SpectralUpsampler` interpolates but can't add detail.
+4. **`chroma_smooth` is pitch-only.** Harmonic separation + `nn_filter` + 9-frame median removes everything percussive, so drum loops render as one flat color. Lite's version is a stand-in (band energy → hue, RMS → lightness) — not musically "chroma", but it tracks hits, which is what the visuals show.
+
+**What lite lacks:** MFCC, 12-bin chroma / CENS, HPCP, key inputs, kickiness, swing, LUFS, pitch salience, `onset_infos.bands` / `band_bools` (used by tag suggestions). `spectral_contrast` is an RMS stand-in. So **lite alone degrades tagging and Library axes**; it wins on timing and visuals.
+
+### Decisions (2026-12-03)
+
+- **Onset fix first** — done (phase 1 below). Re-making existing sidecars is fine; no migration needed.
+- **Ship both engines.** Butter and Lite are both selectable; testing is a light sanity check, not a gate.
+- **Two visual tint modes:** keep Butter's harmonic `chroma_smooth` as **Pitch**, add a lite-style band-energy/RMS series as **Timbre**. Both live in the sidecar; the waveform mode picker chooses.
+- **Separate lite copies.** Butter gets its own port of `LiteAnalysis.cpp` so it can be tuned for desktop/library use without affecting the SSP build. Note the SSP commit it was forked from.
+
+### Phase 1 — Butter onset fix *(implemented, uncommitted)*
+
+`audio_analyzer.py`: `OnsetRate` now gets its own 44.1 kHz copy resampled from the **native-rate** file (keeps the highs its HFC detector needs; no more ×2 rescale or `+0.005` fudge). New `refine_onsets()` moves each onset to the start of its attack at sample resolution (1 ms envelope, 10% floor→peak rise, 1 ms pre-roll, search clamped between neighbours). `BeatsLoudness` / swing / `onset_infos` use the refined times.
+
+A/B with `scripts/ab_onsets.py` — 16 files from `~/Music/Samples and Loops` (drum loops, one-shots, bass, strings, pad, 8-bit arp, brass, vocal, guitar, drone, flute) plus a synthetic file with known onsets:
+
+| | Old Butter | **New Butter** | Lite |
+|---|---|---|---|
+| Synthetic truth: mean abs error | 18.1 ms (all early) | **2.9 ms** (sharp hits exactly −1 ms) | 3.6 ms |
+| Synthetic truth: recall / precision | 14/19, 14/14 | **15/19, 15/15** | 14/19, 14/14 |
+| Median error vs attack, clean material (UKD, SMO, bass, strings, arp) | 13–18 ms early | **1–3.5 ms** | ~5 ms (15 ms grid) |
+| Onsets found (all files) | 240 | **403** | 383 |
+| FM arp loop (16th notes) | 0 onsets | **14** | 8 |
+
+Notes:
+- **~70% more onsets** overall — the old 22 kHz path was missing hits (busy drum loops roughly doubled). Drones and reverb-heavy material also gain onsets (Mid Drone 35 → 79; lite finds 101), so a density control (like lite's RELAX…BUSY) is worth adding.
+- **Soft attacks under loud material** are still weak: 3 of 5 synthetic pad notes are missed by every engine, and the ones found land 28–98 ms late (the attack starts inside a kick's tail, so the floor is high).
+- The "vs attack" score is unreliable on dense/reverberant files (MPC AIF, jazz drums, pad, vocal, flute): when the envelope never drops below 20% of peak, it runs to its window edge. Every engine scores badly there; treat those rows as noise.
+- One-shots starting at t≈0 (snare, guitar) correctly have no interior onsets in Butter; lite fires 2–4 onsets on their decay.
+
+### Phase 1b — Onset density + Leveled scan mode *(implemented, uncommitted)*
+
+**Analyze menu → Onset Scan** (Standard / Leveled) and **Onset Density** (Relax · Loose · Med · Tight · Busy; default Standard + Med). Passed to the worker as `onset_mode` / `density`, recorded in the YAML, also available as `--onset-mode` / `--density` on the CLI.
+
+- **Density** (both modes): every candidate onset is scored by its *leveled band rise* — the dB climb of its strongest band's RMS over 25 ms. Candidates below the density's threshold (10 → 3 dB) drop out, and a minimum gap applies (120 → 30 ms). Relax thins drone wobble and reverb tails (Mid Drone: 45 onsets at Med, 7 at Relax).
+- **Leveled** (optional): bottom-up band detector for gentle attacks. Four bands (20–150, 150–600, 600–3k, 3k+ Hz) are each measured in dB with a floor 45 dB below that band's peak, so a quiet pad swelling 10 dB scores like a loud kick rising 10 dB (the "RMS leveler"). Band peaks are added where OnsetRate found nothing, if they clear a higher bar (15 → 6 dB), hold at least half the rise for 80 ms (swell, not beating/vibrato), and are within 30 dB of the loudest band. Each added onset is refined against its own band's envelope.
+
+Sweep (`scripts/ab_onsets.py --variants …`, synthetic hits + pads file and a pads-only file with 20–150 ms attacks at −6 … −30 dB, plus 9 library files):
+
+| | Standard Med | Leveled Relax | **Leveled Med** | Leveled Busy |
+|---|---|---|---|---|
+| Synthetic truth recall | 19/29 | 25/29 | **28/29** | 28/29 |
+| Synthetic precision | 19/24 | 25/27 | **28/31** | 30/37 |
+| Drums / bass / strings | baseline | sparser | **≈ same as Standard** | ≈ same |
+| Mid Drone / flute / pad loop onsets | 45 / 44 / 15 | 13 / 16 / 9 | 65 / 60 / 20 | 152 / 104 / 34 |
+
+The first untuned leveled pass fired on wobble (drone 186 onsets, flute 188 at Med); the separate band threshold + sustain + relevance checks fixed that.
+
+**Known gap:** slow attacks still land late — 80–150 ms swells come out 20–47 ms after the true start, because the refine threshold sits above the previous note's tail. Next lever: backtrack to where the band's rise *begins* (slope onset) instead of a fraction of floor→peak.
+
+### Phase 2 — Lite engine in Butter *(implemented, uncommitted)*
+
+**Analyze menu → Engine:**
+
+| Engine | What runs | Sidecar `analyzer:` |
+|--------|-----------|---------------------|
+| **Butter** | Python analyzer, Butter onsets (Standard/Leveled scan) | `butter` |
+| **Lite** | In-app SRDP-lite only — no Python, ~0.1 s/file, one job per core. No MFCC/chroma/swing/LUFS/tag bands | `srdp-lite` |
+| **Lite + Butter** | Lite picks onsets in Swift, Python worker does the full analysis around them (onsets refined to the attack) | `butter+lite` |
+
+- `Sources/ButterLite/` — C++ target with a C API (`bl_analyze`, `bl_write_yaml`), forked from serendipity-ssp `core/LiteAnalysis.cpp` @ `4d19f5e`. Uses the file's real sample rate; writes integer `sample_rate`, `onset_density`, no end-of-file onset anchor. Verified identical onsets to the SSP harness on a 48 kHz file.
+- `LiteAnalyzer.swift` decodes with AVAudioFile (mono mixdown) and calls the C API. Onset Density applies to all engines; Onset Scan only to Butter.
+- Worker accepts `"onsets": [...]`; `analyze_file(onset_times=…)` skips OnsetRate and refines the given onsets.
+- `AnalysisResult` reads float or int `sample_rate`.
+
+**Still todo:** `analyzer_version`; Library filter by engine; per-file engine in Get Info (#16); quick-scan (RMS-only) still goes through Python.
+
+### Phase 3 — Timbre / Pitch tint modes
+
+**Status:** Shipped 2026-12-03 (UI + writers). Re-analyze samples to get true `timbre_smooth` from Butter; older sidecars synthesize from rms/centroids, and lite mirrors band-energy into both keys.
+
+1. ~~Butter writes a `timbre_smooth` series (lite-style band energy → hue, RMS → lightness) next to `chroma_smooth`; lite writes both keys (band-energy series).~~
+2. ~~Waveform mode picker: **Glass** (Pitch) + **Timbre** (SSP-style soft wash); Ribbon has a Pitch/Timbre tint toggle. Pitch falls back to Timbre when `chroma_smooth` is flat (drums).~~
+3. Consider finer hop for `rms` / centroid display series in Butter (46 ms today) so Glass shading matches lite.
+
+### Phase 4 *(optional)* — Hybrid
+
+Butter scalars/MFCC/chroma/tag bands + lite onsets and series in one sidecar. Only if Phases 1–3 leave a visible gap.
+
+**Re-run the A/B:** `Runtime/python/bin/python3 scripts/ab_onsets.py --baseline <old audio_analyzer.py> FILE...` (`--make-synthetic OUT.wav` writes a file with known onsets).
+
+### Compatibility notes
+
+- Lite writes `sample_rate: 48000.0` (float); `AnalysisResult` reads `sample_rate as? Int` → nil. Fix the reader to accept floats (or the writer to emit ints).
+- `srdp_harness analyze` passes a fixed 48 kHz to `analyzeLite` — fine on SSP (loader resamples), must use the file's real rate in Butter.
+- Lite refuses to overwrite a "rich" Butter sidecar unless OVR is on; Butter must honor the inverse (don't silently replace an `srdp-lite` sidecar the SSP owns) or at least warn.
+
+**Effort:** Phase 1 done; lite port + engine picker ~2–3 days; Timbre/Pitch modes ~1–2 days; hybrid ~2 days if needed.
+
+**Key files:** `python/analyzer/audio_analyzer.py`, new `Sources/ButterLite/`, `AnalyzerRunner.swift`, `AnalysisSettings.swift`, `AnalysisResult.swift`, `SpectralUpsampler.swift`, `WaveformCanvas.swift`; reference `serendipity-ssp/core/LiteAnalysis.cpp`, `docs/ANALYSIS.md`.
+
+**Open questions:**
+- Default engine for new libraries: Butter (full features, slower) or Lite (instant) with Butter on demand?
+- Per-file density/mode (store in `_edits.yaml` so Re-analyze remembers a pad was scanned Leveled)?
+
+---
+
+## 20. Human Interface refinements
+
+**Shipped (2026-12-03, uncommitted):**
+- **Tune Onsets panel** — toggle on the Classify row opens an "Analysis settings" strip (Engine, Standard/Leveled, Relax…Busy, Re-analyze File, provenance label "Current: Lite · Med · settings differ"). Changing a setting previews onsets live as dashed lines (Lite in-app ~50 ms; Butter via a worker `onsets_only` request ~0.1 s); Keep re-analyzes and saves, Revert discards. Closes when another sample is selected. Same settings as batch analysis.
+- **Onset flash** during playback (time-derived, high-contrast core + wash + edge caps) to spot onsets that don't match the audio.
+- Playhead always contrasts with onset markers (auto-picked per theme).
+- Re-analyze Replaces Edited Onsets preference (Analyze menu).
+
+**Still to do (from the 2026-12-03 review):**
+- ~~**Polish the tuner's look**~~ — *done 2026-12-03:* quieter “Tune” strip (small controls, light background).
+- ~~**B. Split Analyze button**~~ — *done 2026-12-03:* primary Analyze runs selection; chevron menu holds batch / re-analyze / waveforms / fixed BPM / Settings.
+- ~~**C. Settings window (⌘,)**~~ — *done 2026-12-03:* Settings holds engine/scan/density, re-analyze-replaces-edits, files in parallel, verbose log. Analyze menu is actions only, labeled with current settings ("Analyze Current Folder — Lite · Med"), plus "Analyze Selected at Fixed BPM…" (sheet; replaces the in-menu BPM text field) and "Analysis Settings…".
+- ~~**D. Regroup the rows under the waveform**~~ — *done 2026-12-03:* Edit / Play / Process rows; Trim / Slice / Process FX appear only when applicable; Clear Edits confirms first.
+- ~~**E. Polish**~~ — *done 2026-12-03:* view switches (Folders, Library, Tag Zones, PROC, Log) grouped apart from Analyze/Rescan; accessibility labels; ⌘R analyze / ⇧⌘R re-analyze; `[` / `]` onset density when the editor has focus.
+
+**Keep:** keyboard routing (list arrows vs editor, Tab onset nav, Return, ⌘-arrows, undo/redo), waveform and scroll modes, Library / Tag Zones / PROC, meters.
+
+---
+
 ## 15. Stereo overlay waveform mode
 
 **What:** A waveform view that draws **L** and **R** on the same canvas as semi-transparent fills in two distinct colors. Where both channels overlap (mono or correlated signal), the colors blend into a third mixed hue. Where one channel dominates, that channel's color shows through — making stereo width, hard-panned content, and phase issues visible at a glance.
@@ -539,17 +715,19 @@ From original plan — larger bets, not prioritized:
 
 ## Suggested implementation order
 
-1. **#12** Tag layout bug
-2. **#8–11** Tempo/key + FX UI
+1. **#12** Tag layout bug (done)
+2. **#8–11** Tempo/key + FX UI (done 2026-12-03)
 3. **#1** Zero-crossing snap
-4. **#2** Tag suggestions L1+L2
-5. **#3** Library Phase A
-6. **#13** Spectrogram v1
-7. **#15** Stereo overlay waveform
-8. **#16** Get Info metadata inspector
-9. **#4** Script editor Tier A+B
-10. **#5** pygmu audit + worker
-11. **#6** Tag Zones decision (after #2)
-12. **#14** MIDI keyboard v0 → v3
-13. **#17** MuScriptor transcription Phase A → D (see integration plan)
-14. **#7** Verify add-folder UX
+4. **#19** Onset timing fix (done) → lite engine picker → Timbre/Pitch tint modes
+5. **#2** Tag suggestions L1+L2
+6. **#3** Library Phase A
+7. **#13** Spectrogram v1
+8. **#15** Stereo overlay waveform
+9. **#16** Get Info metadata inspector
+10. **#4** Script editor Tier A+B
+11. **#5** pygmu audit + worker
+12. **#6** Tag Zones decision (after #2)
+13. **#14** MIDI keyboard v0 → v3
+14. **#18** Stem separation Phase A (SCNet bundled)
+15. **#17** MuScriptor transcription Phase A → D (see integration plan)
+16. **#7** Verify add-folder UX

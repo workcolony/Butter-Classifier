@@ -34,6 +34,7 @@ enum LibraryScanner {
         var yamlModified: Date?
         var duration: Double?
         var bpm: Double?
+        var keyEst: String?
         var loudnessLUFS: Double?
         var kickiness: Double?
         var swing8th: Double?
@@ -268,6 +269,7 @@ enum LibraryScanner {
             yamlModified: yamlModified,
             duration: result.duration,
             bpm: result.bpm,
+            keyEst: result.keyEst,
             loudnessLUFS: result.loudnessLUFS,
             kickiness: result.kickiness,
             swing8th: result.swing8th,
@@ -325,6 +327,7 @@ enum LibraryScanner {
             sample.yamlModifiedAt = cache.yamlModified
             sample.duration = cache.duration
             sample.bpm = cache.bpm
+            sample.keyEst = cache.keyEst
             sample.loudnessLUFS = cache.loudnessLUFS
             sample.kickiness = cache.kickiness
             sample.swing8th = cache.swing8th
@@ -473,6 +476,7 @@ enum LibraryScanner {
         sample.yamlModifiedAt = yamlModified
         sample.duration = result.duration
         sample.bpm = result.bpm
+        sample.keyEst = result.keyEst
         sample.loudnessLUFS = result.loudnessLUFS
         sample.kickiness = result.kickiness
         sample.swing8th = result.swing8th
