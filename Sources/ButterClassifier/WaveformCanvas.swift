@@ -855,13 +855,12 @@ struct WaveformCanvasLayer: View, Equatable {
                 let ci = min(cents.count - 1, max(0, Int(u * Double(cents.count))))
                 return Float((cents[ci] - cMin) / cSpan)
             }()
+            let contrastMin = model.drawStats.contrastMin
+            let contrastSpan = max(model.drawStats.contrastMax - contrastMin, 1e-9)
             let contrastNorm: Float = {
                 guard !contrast.isEmpty else { return 0.4 }
                 let ci = min(contrast.count - 1, max(0, Int(u * Double(contrast.count))))
-                let v = contrast[ci]
-                let mx = contrast.max() ?? 1
-                let mn = contrast.min() ?? 0
-                return Float((v - mn) / max(mx - mn, 1e-9))
+                return Float((contrast[ci] - contrastMin) / contrastSpan)
             }()
 
             let highF = min(max(0.16 + 0.5 * centNorm, 0.12), 0.7)
@@ -922,19 +921,22 @@ struct WaveformCanvasLayer: View, Equatable {
             Series(values: model.zeroCrossingRate, color: Color(red: 0.95, green: 0.85, blue: 0.3), wash: 0.20),
             Series(values: model.spectralCentroids, color: Color(red: 0.95, green: 0.35, blue: 0.35), wash: 0.28),
         ]
-        let any = series.contains { !$0.values.isEmpty }
-        guard any, duration > 0 else { return }
+        let normalizedSeriesList: [(norm: [Float], color: Color, wash: Double)] = series.compactMap { s in
+            guard !s.values.isEmpty else { return nil }
+            return (normalizedSeries(s.values), s.color, s.wash)
+        }
+        guard !normalizedSeriesList.isEmpty, duration > 0 else { return }
 
-        for s in series where !s.values.isEmpty {
+        for s in normalizedSeriesList {
             drawSeriesWash(
-                ctx: ctx, size: size, values: s.values,
+                ctx: ctx, size: size, norm: s.norm,
                 visibleStart: visibleStart, visibleEnd: visibleEnd, duration: duration,
                 color: s.color, opacity: s.wash
             )
         }
-        for s in series where !s.values.isEmpty {
+        for s in normalizedSeriesList {
             drawSeriesOutline(
-                ctx: ctx, size: size, values: s.values,
+                ctx: ctx, size: size, norm: s.norm,
                 visibleStart: visibleStart, visibleEnd: visibleEnd, duration: duration,
                 color: s.color
             )
@@ -945,46 +947,46 @@ struct WaveformCanvasLayer: View, Equatable {
         guard let mn = values.min(), let mx = values.max(), mx > mn else {
             return values.map { _ in 0.5 }
         }
-        return values.map { Float(($0 - mn) / (mx - mn)) }
+        let invSpan = 1.0 / (mx - mn)
+        return values.map { Float(($0 - mn) * invSpan) }
     }
 
     private static func drawSeriesWash(
         ctx: GraphicsContext,
         size: CGSize,
-        values: [Double],
+        norm: [Float],
         visibleStart: Double,
         visibleEnd: Double,
         duration: Double,
         color: Color,
         opacity: Double
     ) {
-        let norm = normalizedSeries(values)
         let n = norm.count
         guard n > 0 else { return }
-        let cols = Int(size.width)
+        let cols = max(2, Int(size.width))
+        var path = Path()
+        path.move(to: CGPoint(x: 0, y: size.height))
         for x in 0..<cols {
-            let t = visibleStart + (Double(x) + 0.5) / Double(cols) * (visibleEnd - visibleStart)
+            let t = visibleStart + Double(x) / Double(cols - 1) * (visibleEnd - visibleStart)
             let u = t / duration
             let i = min(n - 1, max(0, Int(u * Double(n))))
-            let h = CGFloat(norm[i]) * size.height * 0.92
-            guard h > 1 else { continue }
-            ctx.fill(
-                Path(CGRect(x: CGFloat(x), y: size.height - h, width: 1, height: h)),
-                with: .color(color.opacity(opacity))
-            )
+            let y = size.height - CGFloat(norm[i]) * size.height * 0.92
+            path.addLine(to: CGPoint(x: CGFloat(x), y: y))
         }
+        path.addLine(to: CGPoint(x: CGFloat(cols - 1), y: size.height))
+        path.closeSubpath()
+        ctx.fill(path, with: .color(color.opacity(opacity)))
     }
 
     private static func drawSeriesOutline(
         ctx: GraphicsContext,
         size: CGSize,
-        values: [Double],
+        norm: [Float],
         visibleStart: Double,
         visibleEnd: Double,
         duration: Double,
         color: Color
     ) {
-        let norm = normalizedSeries(values)
         let n = norm.count
         guard n > 1 else { return }
         let cols = max(2, Int(size.width))
@@ -1035,16 +1037,35 @@ struct WaveformCanvasLayer: View, Equatable {
         guard frameSpan > 0 else { return }
 
         let pixelColumns = max(1, Int(ceil(size.width)))
-        let columnW = size.width / CGFloat(pixelColumns)
-
         // Vertical LOD: aggregate Mel bands into display rows when viewport is short.
         let displayRows = min(bands, max(48, Int(ceil(size.height))))
-        let rowH = size.height / CGFloat(displayRows)
 
         let minDB = Double(spec.minDB)
         let maxDB = Double(max(spec.maxDB, spec.minDB + 1))
         let dbSpan = max(maxDB - minDB, 1)
+        let thresholdDB = Float(minDB) + 0.5
         let map = theme.spectrogramColormap
+
+        let lut: [(r: UInt8, g: UInt8, b: UInt8)] = (0..<256).map { idx in
+            let c = map.rgb(at: Double(idx) / 255.0)
+            return (
+                UInt8(min(255, max(0, Int((c.red * 255.0).rounded())))),
+                UInt8(min(255, max(0, Int((c.green * 255.0).rounded())))),
+                UInt8(min(255, max(0, Int((c.blue * 255.0).rounded()))))
+            )
+        }
+
+        let bandB0 = (0..<displayRows).map { row -> Int in
+            let bandPos = (Double(row) + 0.5) / Double(displayRows) * Double(bands - 1)
+            return min(bands - 1, max(0, Int(floor(bandPos))))
+        }
+        let bandB1 = bandB0.map { min(bands - 1, $0 + 1) }
+        let bandFrac = (0..<displayRows).map { row -> Float in
+            let bandPos = (Double(row) + 0.5) / Double(displayRows) * Double(bands - 1)
+            return Float(bandPos - Double(bandB0[row]))
+        }
+
+        var rgba = [UInt8](repeating: 0, count: pixelColumns * displayRows * 4)
 
         for column in 0..<pixelColumns {
             guard let sample = columnSample(
@@ -1054,51 +1075,67 @@ struct WaveformCanvasLayer: View, Equatable {
                 endFrame: endFrame
             ) else { continue }
 
-            let x = CGFloat(column) * columnW
-            let rectW = max(1, columnW + 0.5)
-
             for row in 0..<displayRows {
-                // Continuous Mel position with vertical lerp for smoother zoom.
-                let bandPos = (Double(row) + 0.5) / Double(displayRows) * Double(bands - 1)
-                let b0 = min(bands - 1, max(0, Int(floor(bandPos))))
-                let b1 = min(bands - 1, b0 + 1)
-                let bandFrac = bandPos - Double(b0)
+                let b0 = bandB0[row]
+                let b1 = bandB1[row]
+                let fracB = bandFrac[row]
 
                 let peakDB: Float
                 switch sample {
                 case .aggregate(let lo, let hi):
-                    // Mean over the time bin — max aggregation turns every transient
-                    // into a full-height vertical stripe when zoomed out.
                     var sum: Float = 0
                     var count = 0
                     for frame in lo...hi {
-                        let v0 = spec.powersDB[frame * bands + b0]
-                        let v1 = spec.powersDB[frame * bands + b1]
-                        sum += v0 + Float(bandFrac) * (v1 - v0)
+                        let base = frame * bands
+                        let v0 = spec.powersDB[base + b0]
+                        let v1 = spec.powersDB[base + b1]
+                        sum += v0 + fracB * (v1 - v0)
                         count += 1
                     }
                     peakDB = count > 0 ? sum / Float(count) : Float(minDB)
                 case .lerp(let f0, let f1, let frac):
-                    let a0 = spec.powersDB[f0 * bands + b0]
-                    let a1 = spec.powersDB[f0 * bands + b1]
-                    let c0 = a0 + Float(bandFrac) * (a1 - a0)
-                    let d0 = spec.powersDB[f1 * bands + b0]
-                    let d1 = spec.powersDB[f1 * bands + b1]
-                    let c1 = d0 + Float(bandFrac) * (d1 - d0)
+                    let base0 = f0 * bands
+                    let base1 = f1 * bands
+                    let a0 = spec.powersDB[base0 + b0]
+                    let a1 = spec.powersDB[base0 + b1]
+                    let c0 = a0 + fracB * (a1 - a0)
+                    let d0 = spec.powersDB[base1 + b0]
+                    let d1 = spec.powersDB[base1 + b1]
+                    let c1 = d0 + fracB * (d1 - d0)
                     peakDB = c0 + Float(frac) * (c1 - c0)
                 }
 
-                guard peakDB > Float(minDB) + 0.5 else { continue }
+                guard peakDB > thresholdDB else { continue }
 
-                let t = (Double(peakDB) - minDB) / dbSpan
-                let rgb = map.rgb(at: t)
-                let y = size.height - CGFloat(row + 1) * rowH
-                let rect = CGRect(x: x, y: y, width: rectW, height: rowH + 0.5)
-                ctx.fill(
-                    Path(rect),
-                    with: .color(Color(red: rgb.red, green: rgb.green, blue: rgb.blue))
-                )
+                let t = min(1.0, max(0.0, (Double(peakDB) - minDB) / dbSpan))
+                let lutIdx = min(255, max(0, Int((t * 255.0).rounded())))
+                let color = lut[lutIdx]
+                let imgY = displayRows - 1 - row
+                let px = (imgY * pixelColumns + column) * 4
+                rgba[px] = color.r
+                rgba[px + 1] = color.g
+                rgba[px + 2] = color.b
+                rgba[px + 3] = 255
             }
+        }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        if let provider = CGDataProvider(data: Data(rgba) as CFData),
+           let cgImage = CGImage(
+               width: pixelColumns,
+               height: displayRows,
+               bitsPerComponent: 8,
+               bitsPerPixel: 32,
+               bytesPerRow: pixelColumns * 4,
+               space: colorSpace,
+               bitmapInfo: bitmapInfo,
+               provider: provider,
+               decode: nil,
+               shouldInterpolate: false,
+               intent: .defaultIntent
+           ) {
+            ctx.draw(Image(decorative: cgImage, scale: 1.0), in: CGRect(origin: .zero, size: size))
         }
     }
 
@@ -1177,7 +1214,7 @@ struct WaveformCanvasLayer: View, Equatable {
             guard frame < model.timbreSmooth.count else { return nil }
             return model.timbreSmooth[frame]
         case .pitch:
-            if !isFlatChromaSmooth(model.chromaSmooth), frame < model.chromaSmooth.count {
+            if !model.drawStats.chromaSmoothIsFlat, frame < model.chromaSmooth.count {
                 return model.chromaSmooth[frame]
             }
             if frame < model.timbreSmooth.count {
@@ -1188,16 +1225,6 @@ struct WaveformCanvasLayer: View, Equatable {
             }
             return nil
         }
-    }
-
-    private static func isFlatChromaSmooth(
-        _ frames: [(hue: Double, saturation: Double, lightness: Double)]
-    ) -> Bool {
-        guard frames.count > 2 else { return true }
-        let lights = frames.map(\.lightness)
-        let mean = lights.reduce(0, +) / Double(lights.count)
-        let variance = lights.reduce(0.0) { $0 + ($1 - mean) * ($1 - mean) } / Double(lights.count)
-        return sqrt(variance) < 0.02
     }
 
     private static func dominantGlassFrame(

@@ -127,9 +127,6 @@ enum ProcRunner {
         }
         let base = sourceURL.deletingPathExtension().lastPathComponent + "_ingain"
         let dest = AudioEditor.uniqueURL(inFolder: workDir, baseName: base)
-        if FileManager.default.fileExists(atPath: dest.path) {
-            try FileManager.default.removeItem(at: dest)
-        }
         try FileManager.default.moveItem(at: produced, to: dest)
         return dest
     }
@@ -154,9 +151,6 @@ enum ProcRunner {
         )
         let base = originalSource.deletingPathExtension().lastPathComponent + suffix
         let dest = AudioEditor.uniqueURL(inFolder: destFolder, baseName: base)
-        if FileManager.default.fileExists(atPath: dest.path) {
-            try FileManager.default.removeItem(at: dest)
-        }
         do {
             try FileManager.default.moveItem(at: url, to: dest)
         } catch {
@@ -166,12 +160,25 @@ enum ProcRunner {
         return dest
     }
 
+    private static func clampedParams(_ params: [String: Double], for routine: ProcRoutine) -> [String: Double] {
+        var clamped: [String: Double] = [:]
+        for spec in routine.params {
+            let raw = params[spec.name]
+            var value = (raw?.isFinite == true) ? raw! : spec.default
+            if let minV = spec.min { value = max(minV, value) }
+            if let maxV = spec.max { value = min(maxV, value) }
+            clamped[spec.name] = value
+        }
+        return clamped
+    }
+
     private static func execute(
         routine: ProcRoutine,
-        params: [String: Double],
+        params rawParams: [String: Double],
         sourceURL: URL,
         outputFolder: URL?
     ) throws -> URL {
+        let params = clampedParams(rawParams, for: routine)
         let produced: URL
         switch routine.id {
         case "gain":
@@ -368,9 +375,6 @@ enum ProcRunner {
         guard let folder = outputFolder else { return produced }
         let base = "\(sourceURL.deletingPathExtension().lastPathComponent)_\(routine.suffix)"
         let dest = AudioEditor.uniqueURL(inFolder: folder, baseName: base)
-        if FileManager.default.fileExists(atPath: dest.path) {
-            try FileManager.default.removeItem(at: dest)
-        }
         try FileManager.default.copyItem(at: produced, to: dest)
         if produced != sourceURL {
             try? FileManager.default.removeItem(at: produced)
@@ -382,9 +386,6 @@ enum ProcRunner {
         guard preview else { return url }
         let temp = FileManager.default.temporaryDirectory
             .appendingPathComponent("butter-proc-\(UUID().uuidString).wav")
-        if FileManager.default.fileExists(atPath: temp.path) {
-            try FileManager.default.removeItem(at: temp)
-        }
         try FileManager.default.copyItem(at: url, to: temp)
         if url != sourceURL {
             try? FileManager.default.removeItem(at: url)

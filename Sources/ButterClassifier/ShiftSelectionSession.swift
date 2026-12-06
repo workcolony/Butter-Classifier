@@ -25,10 +25,6 @@ final class ShiftSelectionSession {
         duration: Double
     ) -> ClosedRange<Double>? {
         let forward = direction > 0
-        if extensionDirection != direction {
-            reset()
-            extensionDirection = direction
-        }
         if anchor == nil {
             if let sel = existing {
                 anchor = forward ? sel.lowerBound : sel.upperBound
@@ -38,16 +34,14 @@ final class ShiftSelectionSession {
                 movingEnd = playhead
             }
         }
+        extensionDirection = direction
         guard let fixedAnchor = anchor, let extendFrom = movingEnd else { return nil }
 
-        if forward {
-            guard let target = Self.onsetTime(direction: 1, from: extendFrom, onsets: onsets) else { return nil }
-            movingEnd = target
-            return Self.makeSelection(from: fixedAnchor, to: target)
+        guard let target = Self.onsetTime(direction: forward ? 1 : -1, from: extendFrom, onsets: onsets) else {
+            return nil
         }
-        guard let target = Self.onsetTime(direction: -1, from: extendFrom, onsets: onsets) else { return nil }
         movingEnd = target
-        return Self.makeSelection(from: target, to: fixedAnchor)
+        return Self.makeSelection(from: fixedAnchor, to: target)
     }
 
     func extendByTime(
@@ -58,10 +52,6 @@ final class ShiftSelectionSession {
         step: Double
     ) -> ClosedRange<Double>? {
         let forward = direction > 0
-        if extensionDirection != direction {
-            reset()
-            extensionDirection = direction
-        }
         if anchor == nil {
             if let sel = existing {
                 anchor = forward ? sel.lowerBound : sel.upperBound
@@ -71,18 +61,13 @@ final class ShiftSelectionSession {
                 movingEnd = playhead
             }
         }
+        extensionDirection = direction
         guard let fixedAnchor = anchor else { return nil }
 
-        if forward {
-            let currentEnd = movingEnd ?? fixedAnchor
-            let target = min(currentEnd + step, duration)
-            movingEnd = target
-            return Self.makeSelection(from: fixedAnchor, to: target)
-        }
-        let currentStart = movingEnd ?? fixedAnchor
-        let target = max(currentStart - step, 0)
+        let currentEnd = movingEnd ?? fixedAnchor
+        let target = forward ? min(currentEnd + step, duration) : max(currentEnd - step, 0)
         movingEnd = target
-        return Self.makeSelection(from: target, to: fixedAnchor)
+        return Self.makeSelection(from: fixedAnchor, to: target)
     }
 
     static func collapseSelectionEdge(
@@ -98,9 +83,9 @@ final class ShiftSelectionSession {
         guard !sorted.isEmpty else { return nil }
         let epsilon = 0.002
         if direction > 0 {
-            return sorted.first(where: { $0 > time + epsilon }) ?? sorted.last
+            return sorted.first(where: { $0 > time + epsilon })
         }
-        return sorted.last(where: { $0 < time - epsilon }) ?? sorted.first
+        return sorted.last(where: { $0 < time - epsilon })
     }
 
     static func makeSelection(from start: Double, to end: Double) -> ClosedRange<Double>? {

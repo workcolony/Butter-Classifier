@@ -33,7 +33,7 @@ final class AudioPlayer: NSObject {
     var playbackRate: Float = 1.0 {
         didSet {
             timePitch.rate = Self.clampedRate(playbackRate)
-            resyncPlaybackClock()
+            resyncPlaybackClock(previousRate: oldValue)
         }
     }
     /// Pitch shift multiplier (0.25×–4×), independent of playback rate.
@@ -56,11 +56,54 @@ final class AudioPlayer: NSObject {
     private var meterLeftRMSLinear: Float = 0
     private var meterRightPeakLinear: Float = 0
     private var meterRightRMSLinear: Float = 0
-    private var timer: Timer?
+    private struct UncheckedTimer: @unchecked Sendable {
+        let timer: Timer
+    }
+
+    private final class TeardownBox: @unchecked Sendable {
+        var timer: Timer?
+        var outputTapInstalled = false
+
+        func invalidateTimer() {
+            guard let t = timer else { return }
+            timer = nil
+            if Thread.isMainThread {
+                t.invalidate()
+            } else {
+                let boxed = UncheckedTimer(timer: t)
+                DispatchQueue.main.async { boxed.timer.invalidate() }
+            }
+        }
+    }
+
+    private let teardown = TeardownBox()
     /// Latest PCM from a tap after timePitch (what you hear). Audio-thread writes; MainActor reads.
-    private let outputTapLock = NSLock()
-    private var latestOutputBuffer: AVAudioPCMBuffer?
-    private var outputTapInstalled = false
+    private final class OutputTapBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var latest: AVAudioPCMBuffer?
+
+        func store(_ buffer: AVAudioPCMBuffer) {
+            lock.lock()
+            latest = buffer
+            lock.unlock()
+        }
+
+        func take() -> AVAudioPCMBuffer? {
+            lock.lock()
+            defer { lock.unlock() }
+            let buffer = latest
+            latest = nil
+            return buffer
+        }
+
+        func clear() {
+            lock.lock()
+            latest = nil
+            lock.unlock()
+        }
+    }
+
+    private let outputTapBox = OutputTapBox()
     /// Where the current playback run began, or the last user-set cursor position.
     private var playbackAnchor: Double = 0
     /// Where playback was last paused or stopped.
@@ -83,6 +126,16 @@ final class AudioPlayer: NSObject {
     private var scheduledIsRecursive = false
     /// Elapsed offset into the loop buffer at schedule time (for mid-region resume).
     private var loopBufferElapsedOrigin: Double = 0
+
+    deinit {
+        teardown.invalidateTimer()
+        if teardown.outputTapInstalled {
+            engine.mainMixerNode.removeTap(onBus: 0)
+            teardown.outputTapInstalled = false
+        }
+        outputTapBox.clear()
+        engine.stop()
+    }
 
     private enum LoopBufferMode {
         case forward
@@ -353,6 +406,8 @@ final class AudioPlayer: NSObject {
             return
         }
 
+        playerNode.stop()
+
         guard let forward = readRegionBuffer(regionStart...regionEnd),
               let reversed = reversedCopy(of: forward) else {
             finishFilePlayback()
@@ -368,7 +423,6 @@ final class AudioPlayer: NSObject {
         loopBufferRegion = nil
         loopBufferMode = .reverse
 
-        playerNode.stop()
         playerNode.scheduleBuffer(reversed, at: nil, options: [], completionCallbackType: .dataPlayedBack) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.handleSegmentCompleted(segmentID: segmentID)
@@ -420,6 +474,8 @@ final class AudioPlayer: NSObject {
 
         let loopRegion = start...end
         let resume = resumeAt.map { min(end, max(start, $0)) } ?? (isReversed ? end : start)
+
+        playerNode.stop()
 
         let buffer: AVAudioPCMBuffer
         let mode: LoopBufferMode
@@ -481,7 +537,6 @@ final class AudioPlayer: NSObject {
         scheduledIsReversed = isReversed
         scheduledIsRecursive = effectiveRecursiveLooping
 
-        playerNode.stop()
         playerNode.scheduleBuffer(buffer, at: nil, options: .loops, completionCallbackType: .dataPlayedBack) { _ in }
 
         startScheduledPlayback(fileOrigin: resume, displayTime: resume)
@@ -489,7 +544,16 @@ final class AudioPlayer: NSObject {
 
     private func startScheduledPlayback(fileOrigin: Double, displayTime: Double) {
         if !engine.isRunning {
-            try? engine.start()
+            do {
+                try engine.start()
+            } catch {
+                finishFilePlayback()
+                return
+            }
+        }
+        guard engine.isRunning else {
+            finishFilePlayback()
+            return
         }
         playerNode.play()
         isPlaying = true
@@ -604,7 +668,7 @@ final class AudioPlayer: NSObject {
         if engineFormat?.isEqual(format) == true, engine.attachedNodes.contains(playerNode) {
             applyTimePitch()
             engine.mainMixerNode.outputVolume = volume
-            ensureOutputTap(format: format)
+            ensureOutputTap()
             if !engine.isRunning { try engine.start() }
             return
         }
@@ -613,47 +677,45 @@ final class AudioPlayer: NSObject {
         removeOutputTap()
         engine.reset()
         engine.attach(playerNode)
-        engine.attach(timePitch)
-        engine.connect(playerNode, to: timePitch, format: format)
-        engine.connect(timePitch, to: engine.mainMixerNode, format: format)
+        if format.channelCount > 2 {
+            engine.connect(playerNode, to: engine.mainMixerNode, format: format)
+        } else {
+            engine.attach(timePitch)
+            engine.connect(playerNode, to: timePitch, format: format)
+            engine.connect(timePitch, to: engine.mainMixerNode, format: format)
+        }
         engineFormat = format
         applyTimePitch()
         engine.mainMixerNode.outputVolume = volume
-        ensureOutputTap(format: format)
+        ensureOutputTap()
         try engine.start()
     }
 
     /// Tap the mixer so meters / RTA see post–timePitch audio (rate + pitch), not raw file PCM.
-    private func ensureOutputTap(format: AVAudioFormat) {
-        guard !outputTapInstalled else { return }
+    private func ensureOutputTap() {
+        guard !teardown.outputTapInstalled else { return }
         let bufferSize: AVAudioFrameCount = 1024
-        engine.mainMixerNode.installTap(onBus: 0, bufferSize: bufferSize, format: format) { [weak self] buffer, _ in
-            guard let self, let copy = Self.copyPCMBuffer(buffer) else { return }
-            self.outputTapLock.lock()
-            self.latestOutputBuffer = copy
-            self.outputTapLock.unlock()
+        let box = outputTapBox
+        engine.mainMixerNode.installTap(onBus: 0, bufferSize: bufferSize, format: nil) { buffer, _ in
+            guard let copy = Self.copyPCMBuffer(buffer) else { return }
+            box.store(copy)
         }
-        outputTapInstalled = true
+        teardown.outputTapInstalled = true
     }
 
     private func removeOutputTap() {
-        guard outputTapInstalled else { return }
+        guard teardown.outputTapInstalled else { return }
         engine.mainMixerNode.removeTap(onBus: 0)
-        outputTapInstalled = false
-        outputTapLock.lock()
-        latestOutputBuffer = nil
-        outputTapLock.unlock()
+        teardown.outputTapInstalled = false
+        outputTapBox.clear()
     }
 
     private func takeLatestOutputBuffer() -> AVAudioPCMBuffer? {
-        outputTapLock.lock()
-        defer { outputTapLock.unlock() }
-        let buffer = latestOutputBuffer
-        latestOutputBuffer = nil
-        return buffer
+        outputTapBox.take()
     }
 
-    private static func copyPCMBuffer(_ source: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+    private nonisolated static func copyPCMBuffer(_ source: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard source.frameLength > 0, !source.format.isInterleaved else { return nil }
         guard let copy = AVAudioPCMBuffer(pcmFormat: source.format, frameCapacity: source.frameLength) else {
             return nil
         }
@@ -672,16 +734,26 @@ final class AudioPlayer: NSObject {
         timePitch.pitch = Self.pitchRatioToCents(playbackPitch)
     }
 
-    private func resyncPlaybackClock() {
-        guard isPlaying, playbackClockStart != nil else { return }
-        updateCurrentTimeFromClock()
-        playbackFileOrigin = currentTime
-        playbackClockStart = CFAbsoluteTimeGetCurrent()
+    private func resyncPlaybackClock(previousRate: Float) {
+        guard isPlaying, let start = playbackClockStart else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        let elapsed = (now - start) * Double(Self.clampedRate(previousRate))
+        updateCurrentTimeFromClock(elapsed: elapsed)
+        if isLoopBufferPlaying {
+            loopBufferElapsedOrigin += elapsed
+        } else {
+            playbackFileOrigin = currentTime
+        }
+        playbackClockStart = now
     }
 
     private func updateCurrentTimeFromClock() {
         guard let start = playbackClockStart else { return }
         let elapsed = (CFAbsoluteTimeGetCurrent() - start) * Double(Self.clampedRate(playbackRate))
+        updateCurrentTimeFromClock(elapsed: elapsed)
+    }
+
+    private func updateCurrentTimeFromClock(elapsed: Double) {
 
         if isLoopBufferPlaying, let region = loopBufferRegion {
             let loopLen = region.upperBound - region.lowerBound
@@ -743,7 +815,7 @@ final class AudioPlayer: NSObject {
         stopTimer()
         // 30 Hz when a live OVER is active so VU/RTA feel snappy; otherwise 20 Hz is enough.
         let hz = LiveSpectrumAnalyzer.shared.needs(for: activeLiveOverlay) ? 30.0 : 20.0
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / hz, repeats: true) { [weak self] _ in
+        teardown.timer = Timer.scheduledTimer(withTimeInterval: 1.0 / hz, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isPlaying else { return }
 
@@ -811,8 +883,10 @@ final class AudioPlayer: NSObject {
         }
 
         let overlay = activeLiveOverlay
-        // Prefer post–timePitch tap (reflects playback rate / pitch). Fall back to file peek.
-        let buffer: AVAudioPCMBuffer? = takeLatestOutputBuffer() ?? readMeterFileBuffer(at: time, overlay: overlay)
+        // Prefer post–timePitch tap (already scaled by mainMixerNode.outputVolume). Fall back to file peek.
+        let tapBuffer = takeLatestOutputBuffer()
+        let buffer: AVAudioPCMBuffer? = tapBuffer ?? readMeterFileBuffer(at: time, overlay: overlay)
+        let meterGain: Float = tapBuffer != nil ? 1.0 : volume
         guard let buffer else {
             decayMeter()
             return
@@ -820,14 +894,14 @@ final class AudioPlayer: NSObject {
 
         let measured = measure(buffer: buffer)
         applyChannelBallistics(
-            leftPeak: measured.leftPeak * volume,
-            leftRMS: measured.leftRMS * volume,
-            rightPeak: measured.rightPeak * volume,
-            rightRMS: measured.rightRMS * volume
+            leftPeak: measured.leftPeak * meterGain,
+            leftRMS: measured.leftRMS * meterGain,
+            rightPeak: measured.rightPeak * meterGain,
+            rightRMS: measured.rightRMS * meterGain
         )
 
         if LiveSpectrumAnalyzer.shared.needs(for: overlay) {
-            LiveSpectrumAnalyzer.shared.ingest(buffer: buffer, overlay: overlay, volume: volume)
+            LiveSpectrumAnalyzer.shared.ingest(buffer: buffer, overlay: overlay, volume: meterGain)
         } else {
             LiveSpectrumAnalyzer.shared.idle()
         }
@@ -956,8 +1030,7 @@ final class AudioPlayer: NSObject {
     }
 
     private func stopTimer() {
-        timer?.invalidate()
-        timer = nil
+        teardown.invalidateTimer()
     }
 
     /// True when the live loop region differs from the region currently scheduled as a loop buffer.

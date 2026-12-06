@@ -1,6 +1,6 @@
 import Foundation
 
-struct ProcParam: Codable, Identifiable {
+struct ProcParam: Codable, Identifiable, Sendable {
     let name: String
     let label: String
     let `default`: Double
@@ -15,20 +15,20 @@ struct ProcParam: Codable, Identifiable {
     }
 }
 
-struct ProcRoutine: Codable, Identifiable {
+struct ProcRoutine: Codable, Identifiable, Sendable {
     let id: String
     let label: String
     let suffix: String
     let params: [ProcParam]
 }
 
-struct ProcGroup: Codable, Identifiable {
+struct ProcGroup: Codable, Identifiable, Sendable {
     let id: String
     let label: String
     let routines: [ProcRoutine]
 }
 
-struct ProcCatalog: Codable {
+struct ProcCatalog: Codable, Sendable {
     let groups: [ProcGroup]
 
     func routine(id: String) -> ProcRoutine? {
@@ -63,7 +63,8 @@ struct ProcCatalog: Codable {
     ])
 
     static let shared: ProcCatalog = {
-        if let url = Bundle.main.url(forResource: "proc-routines", withExtension: "json"),
+        if let url = Bundle.main.url(forResource: "proc-routines", withExtension: "json")
+            ?? Bundle.module.url(forResource: "proc-routines", withExtension: "json"),
            let data = try? Data(contentsOf: url),
            let catalog = try? JSONDecoder().decode(ProcCatalog.self, from: data),
            !catalog.groups.isEmpty {

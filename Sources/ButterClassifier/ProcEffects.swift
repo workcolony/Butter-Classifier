@@ -125,7 +125,7 @@ enum ProcEffects {
         let wet = Float(max(0, min(1, mix)))
         let dry = 1 - wet
         let gain = Float(pow(10.0, drive / 20.0))
-        let norm = tanh(gain)
+        let norm = max(Float(1e-6), tanh(gain))
 
         for ch in 0..<channels {
             var samples = Array(UnsafeBufferPointer(start: data[ch], count: frames))
@@ -189,7 +189,7 @@ enum ProcEffects {
 
         let center = max(0, min(1, position))
         let grainCount = max(1, Int(density * Double(frames) / Double(grainFrames)))
-        let jitterCents = pitchJitter
+        let jitterCents = abs(pitchJitter)
 
         var window = [Float](repeating: 0, count: grainFrames)
         vDSP_hann_window(&window, vDSP_Length(grainFrames), Int32(vDSP_HANN_NORM))
@@ -218,14 +218,14 @@ enum ProcEffects {
                     guard dstIdx < frames else { break }
                     let w = window[i]
                     wet[ch][dstIdx] += sample * w
-                    if ch == 0 { norm[dstIdx] += w * w }
+                    if ch == 0 { norm[dstIdx] += w }
                 }
             }
         }
 
         for ch in 0..<channels {
             for i in 0..<frames {
-                let wetSample = norm[i] > 1e-6 ? wet[ch][i] / norm[i] : 0
+                let wetSample = norm[i] > 1e-6 ? wet[ch][i] / max(norm[i], 1.0) : 0
                 data[ch][i] = data[ch][i] * dryMix + wetSample * wetMix
             }
         }
@@ -366,9 +366,9 @@ enum ProcEffects {
             let drySamples = Array(UnsafeBufferPointer(start: data[ch], count: frames))
             let shifted = try stftProcess(drySamples) { mag, _ in
                 var m = [Float](repeating: 0, count: mag.count)
-                for i in 0..<mag.count {
+                for i in 1..<mag.count {
                     let dst = i + binShift
-                    if dst >= 0 && dst < mag.count {
+                    if dst >= 1 && dst < mag.count {
                         m[dst] = mag[i]
                     }
                 }
@@ -442,7 +442,8 @@ enum ProcEffects {
             let grainFrames = max(1, baseGrain + Int.random(in: -baseGrain / 3...baseGrain / 3))
             let srcStart = min(maxStart, max(0, Int.random(in: 0...maxStart) + Int.random(in: -posSpread...posSpread)))
             let dstStart = Int.random(in: 0...max(0, frames - grainFrames))
-            let ratio = Float(pow(2.0, Double.random(in: -pitchRand...pitchRand) / 1200.0))
+            let pitchRange = abs(pitchRand)
+            let ratio = Float(pow(2.0, Double.random(in: -pitchRange...pitchRange) / 1200.0))
 
             var window = [Float](repeating: 0, count: grainFrames)
             vDSP_hann_window(&window, vDSP_Length(grainFrames), Int32(vDSP_HANN_NORM))
@@ -459,14 +460,14 @@ enum ProcEffects {
                     guard dstIdx < frames else { break }
                     let w = window[i]
                     wet[ch][dstIdx] += sample * w
-                    if ch == 0 { norm[dstIdx] += w * w }
+                    if ch == 0 { norm[dstIdx] += w }
                 }
             }
         }
 
         for ch in 0..<channels {
             for i in 0..<frames {
-                let wetSample = norm[i] > 1e-6 ? wet[ch][i] / norm[i] : 0
+                let wetSample = norm[i] > 1e-6 ? wet[ch][i] / max(norm[i], 1.0) : 0
                 data[ch][i] = data[ch][i] * dryMix + wetSample * wetMix
             }
         }
@@ -556,9 +557,11 @@ enum ProcEffects {
     }
 
     private static func peakingEQ(_ samples: [Float], sampleRate: Double, freq: Double, q: Double, gainDb: Double) -> [Float] {
+        guard sampleRate > 0 else { return samples }
         var out = samples
         let a = pow(10.0, gainDb / 40.0)
-        let w0 = 2 * Double.pi * freq / sampleRate
+        let fc = max(20.0, min(freq, sampleRate * 0.45))
+        let w0 = 2 * Double.pi * fc / sampleRate
         let alpha = sin(w0) / (2 * q)
         let cosw0 = cos(w0)
         let a0 = Float(1 + alpha / a)
@@ -579,19 +582,27 @@ enum ProcEffects {
     }
 
     private static func stateVariableFilter(_ samples: [Float], sampleRate: Double, cutoff: Double, q: Double, mode: Int) -> [Float] {
+        guard sampleRate > 0 else { return samples }
         var out = [Float](repeating: 0, count: samples.count)
-        let f = Float(2 * sin(Double.pi * min(0.49, cutoff / sampleRate)))
-        let qInv = Float(1 / max(0.1, q))
-        var low: Float = 0, band: Float = 0
+        let fc = max(20.0, min(cutoff, sampleRate * 0.45))
+        let g = tan(Double.pi * fc / sampleRate)
+        let k = 1.0 / max(0.1, q)
+        let a1 = 1.0 / (1.0 + g * (g + k))
+        let a2 = g * a1
+        let a3 = g * a2
+        var ic1eq = 0.0
+        var ic2eq = 0.0
         for i in 0..<samples.count {
-            let input = samples[i]
-            low += f * band
-            let high = input - low - qInv * band
-            band += f * high
+            let v0 = Double(samples[i])
+            let v3 = v0 - ic2eq
+            let v1 = a1 * ic1eq + a2 * v3
+            let v2 = ic2eq + a2 * ic1eq + a3 * v3
+            ic1eq = 2.0 * v1 - ic1eq
+            ic2eq = 2.0 * v2 - ic2eq
             switch mode {
-            case 1: out[i] = high
-            case 2: out[i] = band
-            default: out[i] = low
+            case 1: out[i] = Float(v0 - k * v1 - v2)
+            case 2: out[i] = Float(v1)
+            default: out[i] = Float(v2)
             }
         }
         return out
@@ -681,22 +692,27 @@ enum ProcEffects {
                     var split = DSPSplitComplex(realp: realBuf.baseAddress!, imagp: imagBuf.baseAddress!)
                     vDSP_fft_zrip(setup, &split, 1, log2n, FFTDirection(FFT_FORWARD))
 
-                    var mag = [Float](repeating: 0, count: fftSize / 2)
-                    var phase = [Float](repeating: 0, count: fftSize / 2)
-                    for i in 0..<fftSize / 2 {
+                    let dc = realBuf[0]
+                    let nyq = imagBuf[0]
+                    let half = fftSize / 2
+                    var mag = [Float](repeating: 0, count: half)
+                    var phase = [Float](repeating: 0, count: half)
+                    for i in 1..<half {
                         let r = realBuf[i]
                         let im = imagBuf[i]
                         mag[i] = sqrt(r * r + im * im)
                         phase[i] = atan2(im, r)
                     }
                     let newMag = magnitudeMap(mag, phase)
-                    for i in 0..<fftSize / 2 {
+                    for i in 1..<half {
                         realBuf[i] = newMag[i] * cos(phase[i])
                         imagBuf[i] = newMag[i] * sin(phase[i])
                     }
+                    realBuf[0] = dc
+                    imagBuf[0] = nyq
 
                     vDSP_fft_zrip(setup, &split, 1, log2n, FFTDirection(FFT_INVERSE))
-                    var scale = Float(1.0 / Float(fftSize))
+                    var scale = Float(1.0 / Float(2 * fftSize))
                     vDSP_vsmul(realBuf.baseAddress!, 1, &scale, realBuf.baseAddress!, 1, vDSP_Length(fftSize / 2))
                     vDSP_vsmul(imagBuf.baseAddress!, 1, &scale, imagBuf.baseAddress!, 1, vDSP_Length(fftSize / 2))
                 }

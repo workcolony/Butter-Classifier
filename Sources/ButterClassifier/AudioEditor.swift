@@ -477,7 +477,7 @@ enum AudioEditor {
         let frames = Int(buffer.frameLength)
         let channels = Int(format.channelCount)
         let drive = Float(pow(10.0, driveDB / 20.0))
-        let norm = tanh(drive)
+        let norm = max(Float(1e-6), tanh(drive))
         for ch in 0..<channels {
             for i in 0..<frames {
                 data[ch][i] = tanh(data[ch][i] * drive) / norm
@@ -529,8 +529,8 @@ enum AudioEditor {
         let frames = Int(buffer.frameLength)
         let channels = Int(format.channelCount)
         let sr = format.sampleRate
-        let inFrames = min(Int(inMs / 1000.0 * sr), frames / 2)
-        let outFrames = min(Int(outMs / 1000.0 * sr), frames / 2)
+        let inFrames = max(0, min(Int(max(0, inMs) / 1000.0 * sr), frames / 2))
+        let outFrames = max(0, min(Int(max(0, outMs) / 1000.0 * sr), frames / 2))
         for ch in 0..<channels {
             for i in 0..<inFrames {
                 let g = Float(i) / Float(max(1, inFrames))
@@ -586,7 +586,9 @@ enum AudioEditor {
 
         let endFrame = min(totalFrames, startFrame + grainFrames)
         let grain = try copySegment(of: buffer, format: format, startFrame: startFrame, endFrame: endFrame)
-        let outFrames = grainFrames * count
+        let actualGrainFrames = Int(grain.frameLength)
+        guard actualGrainFrames > 0 else { throw EditError.emptyFile }
+        let outFrames = actualGrainFrames * count
         guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(outFrames)),
               let src = grain.floatChannelData, let dst = out.floatChannelData else {
             throw EditError.bufferAllocation
@@ -594,8 +596,8 @@ enum AudioEditor {
         let channels = Int(format.channelCount)
         for ch in 0..<channels {
             for rep in 0..<count {
-                let offset = rep * grainFrames
-                for i in 0..<grainFrames {
+                let offset = rep * actualGrainFrames
+                for i in 0..<actualGrainFrames {
                     dst[ch][offset + i] = src[ch][i]
                 }
             }
@@ -691,14 +693,14 @@ enum AudioEditor {
                     guard dstIdx < frames else { break }
                     let w = window[i]
                     wet[ch][dstIdx] += data[ch][srcStart + i] * w
-                    if ch == 0 { norm[dstIdx] += w * w }
+                    if ch == 0 { norm[dstIdx] += w }
                 }
             }
         }
 
         for ch in 0..<channels {
             for i in 0..<frames {
-                let wetSample = norm[i] > 1e-6 ? wet[ch][i] / norm[i] : 0
+                let wetSample = norm[i] > 1e-6 ? wet[ch][i] / max(norm[i], 1.0) : 0
                 data[ch][i] = data[ch][i] * dryMix + wetSample * wetMix
             }
         }
@@ -713,7 +715,8 @@ enum AudioEditor {
         let sr = format.sampleRate
         let totalFrames = Int(buffer.frameLength)
         let stepFrames = max(1, Int(stepMs / 1000.0 * sr))
-        let fadeFrames = min(max(0, Int(fadeMs / 1000.0 * sr)), stepFrames / 2)
+        let maxFade = max(0, (stepFrames - 1) / 2)
+        let fadeFrames = min(max(0, Int(fadeMs / 1000.0 * sr)), maxFade)
         let count = max(2, Int(steps))
         let maxStart = max(0, totalFrames - stepFrames)
         guard maxStart > 0 else { throw EditError.emptyFile }
@@ -721,7 +724,7 @@ enum AudioEditor {
         var starts = (0..<count).map { _ in Int.random(in: 0...maxStart) }
         starts.shuffle()
 
-        let overlap = fadeFrames * 2
+        let overlap = fadeFrames
         let outFrames = count * stepFrames - max(0, count - 1) * overlap
         guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(outFrames)),
               let dst = out.floatChannelData else {
@@ -839,21 +842,26 @@ enum AudioEditor {
                     )
                     vDSP_fft_zrip(setup, &split, 1, log2n, FFTDirection(FFT_FORWARD))
 
-                    var power = [Float](repeating: 0, count: fftSize / 2)
-                    vDSP_zvmags(&split, 1, &power, 1, vDSP_Length(fftSize / 2))
-                    let blurredPower = boxBlur(power, radius: blurRadius)
+                    let dc = realBuf[0]
+                    let nyq = imagBuf[0]
+                    let half = fftSize / 2
+                    var power = [Float](repeating: 0, count: half)
+                    vDSP_zvmags(&split, 1, &power, 1, vDSP_Length(half))
+                    let blurredPower = boxBlur(Array(power[1..<half]), radius: blurRadius)
 
-                    for i in 0..<fftSize / 2 {
+                    for i in 1..<half {
                         let origMag = sqrt(max(power[i], 1e-12))
-                        let newMag = sqrt(max(blurredPower[i], 1e-12))
+                        let newMag = sqrt(max(blurredPower[i - 1], 1e-12))
                         let scale = newMag / origMag
                         realBuf[i] *= scale
                         imagBuf[i] *= scale
                     }
+                    realBuf[0] = dc
+                    imagBuf[0] = nyq
 
                     vDSP_fft_zrip(setup, &split, 1, log2n, FFTDirection(FFT_INVERSE))
 
-                    var scale = Float(1.0 / Float(fftSize))
+                    var scale = Float(1.0 / Float(2 * fftSize))
                     vDSP_vsmul(realBuf.baseAddress!, 1, &scale, realBuf.baseAddress!, 1, vDSP_Length(fftSize / 2))
                     vDSP_vsmul(imagBuf.baseAddress!, 1, &scale, imagBuf.baseAddress!, 1, vDSP_Length(fftSize / 2))
                 }

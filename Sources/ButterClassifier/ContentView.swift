@@ -26,6 +26,7 @@ struct ContentView: View {
     @State private var sortOrder = [KeyPathComparator(\SampleFileRow.name)]
     @State private var listRows: [SampleFileRow] = []
     @State private var pendingAnalyzedPaths: Set<String> = []
+    @State private var pendingOnsetResetPaths: Set<String> = []
     @State private var analyzedRefreshTask: Task<Void, Never>?
     @State private var sampleLookup: [PersistentIdentifier: SampleFile] = [:]
     @State private var folderScopedCount = 0
@@ -45,8 +46,12 @@ struct ContentView: View {
     @State private var libraryHydrateProgress: (completed: Int, total: Int)?
     /// True for the whole scan + hydrate window so list rebuilds don't thrash the UI.
     @State private var isLibraryBusy = false
+    @State private var rescanTask: Task<Void, Never>?
+    @State private var pendingRescanAgain = false
+    @State private var pendingAnalyzeFolders: Set<String> = []
     @State private var waveformPrecomputeProgress: (completed: Int, total: Int, name: String)?
     @State private var waveformPrecomputeTask: Task<Void, Never>?
+    @State private var waveformPrecomputeToken = UUID()
     @State private var showFixedBpmSheet = false
     @State private var editorFocused = false
     @State private var keyboardRouter = EditorKeyboardRouter()
@@ -191,7 +196,7 @@ struct ContentView: View {
     private func notifyTagsChanged() {
         tagsCatalogRevision += 1
         if selectedSamples.count > 1 {
-            for sample in selectedSamples { patchListRow(for: sample) }
+            patchListRows(for: selectedSamples)
         } else if let sample = detailSample {
             patchListRow(for: sample)
         }
@@ -596,65 +601,82 @@ struct ContentView: View {
     }
 
     private func rescanAsync(analyzeFolders: [String] = []) async {
-        isLibraryBusy = true
-        libraryScanProgress = (0, 0)
-        libraryHydrateProgress = nil
-        defer {
-            isLibraryBusy = false
-            libraryScanProgress = nil
-            libraryHydrateProgress = nil
-        }
-        var lastProgressAt = Date.distantPast
-        var lastPublished = -1
-        let dirtyPaths = await LibraryScanner.scanAll(
-            context: context,
-            tagPreset: tagZoneStore.selected,
-            userVocabulary: tagVocabulary.tags,
-            onProgress: { completed, total in
-                let now = Date()
-                let step = max(1, total / 40)
-                let due = completed == 0
-                    || completed == total
-                    || completed - lastPublished >= step
-                    || now.timeIntervalSince(lastProgressAt) >= 0.12
-                guard due else { return }
-                lastProgressAt = now
-                lastPublished = completed
-                libraryScanProgress = (completed, total)
-            }
-        )
-        // List is ready after the cheap index pass — don't wait on sidecar hydrate.
-        libraryScanProgress = nil
-        rebuildListRows()
-        suggestionRevision += 1
-
-        if !dirtyPaths.isEmpty {
-            let paths = dirtyPaths
-            libraryHydrateProgress = (0, paths.count)
-            lastProgressAt = Date.distantPast
-            lastPublished = -1
-            await LibraryScanner.hydrateSidecars(context: context, paths: paths) { completed, total in
-                let now = Date()
-                let step = max(1, total / 40)
-                let due = completed == 0
-                    || completed == total
-                    || completed - lastPublished >= step
-                    || now.timeIntervalSince(lastProgressAt) >= 0.12
-                guard due else { return }
-                lastProgressAt = now
-                lastPublished = completed
-                libraryHydrateProgress = (completed, total)
-            }
-            libraryHydrateProgress = nil
-            rebuildListRows()
-            suggestionRevision += 1
+        pendingAnalyzeFolders.formUnion(analyzeFolders)
+        if let active = rescanTask {
+            pendingRescanAgain = true
+            await active.value
+            return
         }
 
-        guard !analyzeFolders.isEmpty else { return }
-        let folderSet = Set(analyzeFolders)
-        let toAnalyze = samples
-            .filter { folderSet.contains($0.watchedFolderPath) && !$0.isAnalyzed }
-        enqueueSamples(toAnalyze, force: false)
+        let task = Task { @MainActor in
+            isLibraryBusy = true
+            defer {
+                isLibraryBusy = false
+                libraryScanProgress = nil
+                libraryHydrateProgress = nil
+                rescanTask = nil
+            }
+
+            repeat {
+                pendingRescanAgain = false
+                let requestedAnalyze = pendingAnalyzeFolders
+                pendingAnalyzeFolders.removeAll()
+
+                libraryScanProgress = (0, 0)
+                libraryHydrateProgress = nil
+                var lastProgressAt = Date.distantPast
+                var lastPublished = -1
+                _ = await LibraryScanner.scanAll(
+                    context: context,
+                    tagPreset: tagZoneStore.selected,
+                    userVocabulary: tagVocabulary.tags,
+                    onProgress: { completed, total in
+                        let now = Date()
+                        let step = max(1, total / 40)
+                        let due = completed == 0
+                            || completed == total
+                            || completed - lastPublished >= step
+                            || now.timeIntervalSince(lastProgressAt) >= 0.12
+                        guard due else { return }
+                        lastProgressAt = now
+                        lastPublished = completed
+                        libraryScanProgress = (completed, total)
+                    }
+                )
+                // List is ready after the cheap index pass — don't wait on sidecar hydrate.
+                libraryScanProgress = nil
+                rebuildListRows()
+                suggestionRevision += 1
+
+                libraryHydrateProgress = (0, 0)
+                lastProgressAt = Date.distantPast
+                lastPublished = -1
+                await LibraryScanner.hydrateSidecars(context: context, paths: nil) { completed, total in
+                    let now = Date()
+                    let step = max(1, total / 40)
+                    let due = completed == 0
+                        || completed == total
+                        || completed - lastPublished >= step
+                        || now.timeIntervalSince(lastProgressAt) >= 0.12
+                    guard due else { return }
+                    lastProgressAt = now
+                    lastPublished = completed
+                    libraryHydrateProgress = (completed, total)
+                }
+                libraryHydrateProgress = nil
+                rebuildListRows()
+                suggestionRevision += 1
+
+                if !requestedAnalyze.isEmpty {
+                    let allSamples = (try? context.fetch(FetchDescriptor<SampleFile>())) ?? samples
+                    let toAnalyze = allSamples
+                        .filter { requestedAnalyze.contains($0.watchedFolderPath) && !$0.isAnalyzed }
+                    enqueueSamples(toAnalyze, force: false)
+                }
+            } while pendingRescanAgain || !pendingAnalyzeFolders.isEmpty
+        }
+        rescanTask = task
+        await task.value
     }
 
     private var procDetailColumn: some View {
@@ -673,8 +695,10 @@ struct ContentView: View {
             player: player,
             cropRange: waveformSelection,
             onCommitted: { url in
-                rescan()
-                focusSample(atPath: url.path)
+                Task {
+                    await rescanAsync()
+                    focusSample(atPath: url.path)
+                }
             }
         )
         .id(sample.persistentModelID)
@@ -869,6 +893,7 @@ struct ContentView: View {
             if runner.isRunning || waveformPrecomputeTask != nil {
                 Button {
                     runner.cancelAll()
+                    pendingOnsetResetPaths.removeAll()
                     cancelWaveformPrecompute()
                 } label: {
                     Label("Stop", systemImage: "stop.circle")
@@ -984,20 +1009,11 @@ struct ContentView: View {
     }
 
     private func enqueueSamples(_ samples: [SampleFile], force: Bool, bpm: Double? = nil) {
-        // Edited onsets always override analysis onsets, so a forced re-analyze would
-        // otherwise never show its new onsets. Loop, BPM and key edits are kept.
+        // Edited onsets always override analysis onsets, so defer clearing them
+        // until the replacement analysis YAML actually succeeds.
         if force && AnalysisSettings.reanalyzeReplacesEditedOnsets {
-            var cleared: [SampleFile] = []
             for sample in samples {
-                var edits = EditSidecar.load(fromAudioPath: sample.path)
-                guard edits.onsetTimes != nil else { continue }
-                edits.onsetTimes = nil
-                try? EditSidecar.save(edits, audioPath: sample.path)
-                if LibraryScanner.refreshEdits(for: sample) { cleared.append(sample) }
-            }
-            if !cleared.isEmpty {
-                try? context.save()
-                patchListRows(for: cleared)
+                pendingOnsetResetPaths.insert(sample.path)
             }
         }
         let files = samples
@@ -1040,6 +1056,8 @@ struct ContentView: View {
         guard !paths.isEmpty else { return }
         cancelWaveformPrecompute()
 
+        let token = UUID()
+        waveformPrecomputeToken = token
         waveformPrecomputeProgress = (completed: 0, total: paths.count, name: "")
         waveformPrecomputeTask = Task(priority: .utility) {
             let total = paths.count
@@ -1047,16 +1065,19 @@ struct ContentView: View {
                 guard !Task.isCancelled else { break }
                 let name = URL(fileURLWithPath: path).lastPathComponent
                 await MainActor.run {
+                    guard waveformPrecomputeToken == token else { return }
                     waveformPrecomputeProgress = (completed: index, total: total, name: name)
                 }
                 await WaveformCache.shared.precomputeWaveformAndSpectrogram(
                     for: URL(fileURLWithPath: path)
                 )
                 await MainActor.run {
+                    guard waveformPrecomputeToken == token else { return }
                     waveformPrecomputeProgress = (completed: index + 1, total: total, name: name)
                 }
             }
             await MainActor.run {
+                guard waveformPrecomputeToken == token else { return }
                 waveformPrecomputeProgress = nil
                 waveformPrecomputeTask = nil
             }
@@ -1064,6 +1085,7 @@ struct ContentView: View {
     }
 
     private func cancelWaveformPrecompute() {
+        waveformPrecomputeToken = UUID()
         waveformPrecomputeTask?.cancel()
         waveformPrecomputeTask = nil
         waveformPrecomputeProgress = nil
@@ -1076,15 +1098,29 @@ struct ContentView: View {
         pendingAnalyzedPaths.insert(path)
         guard analyzedRefreshTask == nil else { return }
         analyzedRefreshTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            let paths = pendingAnalyzedPaths
-            pendingAnalyzedPaths.removeAll()
-            analyzedRefreshTask = nil
-            await refreshAnalyzedFiles(paths)
+            defer { analyzedRefreshTask = nil }
+            while !pendingAnalyzedPaths.isEmpty {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                let paths = pendingAnalyzedPaths
+                pendingAnalyzedPaths.removeAll()
+                await refreshAnalyzedFiles(paths)
+            }
         }
     }
 
     private func refreshAnalyzedFiles(_ paths: Set<String>) async {
+        let pathsToClearOnsets = paths.intersection(pendingOnsetResetPaths)
+        pendingOnsetResetPaths.subtract(pathsToClearOnsets)
+        if !pathsToClearOnsets.isEmpty {
+            await Task.detached(priority: .utility) {
+                for path in pathsToClearOnsets {
+                    var edits = EditSidecar.load(fromAudioPath: path)
+                    guard edits.onsetTimes != nil else { continue }
+                    edits.onsetTimes = nil
+                    try? EditSidecar.save(edits, audioPath: path)
+                }
+            }.value
+        }
         let byPath = Dictionary(samples.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
         let batch = paths.compactMap { byPath[$0] }
         await withTaskGroup(of: Void.self) { group in
@@ -1216,6 +1252,10 @@ struct ContentView: View {
     }
 
     private func rescan() {
+        guard rescanTask == nil else {
+            pendingRescanAgain = true
+            return
+        }
         Task { await rescanAsync() }
     }
 }

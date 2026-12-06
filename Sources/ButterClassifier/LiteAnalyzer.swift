@@ -37,7 +37,6 @@ enum LiteAnalyzer {
             bl_analyze($0.baseAddress, pcm.count, 1, sampleRate, density.liteLevel, &analysis)
         }) == 0 else { throw Failure(message: "lite analysis failed") }
         defer { bl_free(&analysis) }
-        try? FileManager.default.removeItem(atPath: yamlPath)
         guard bl_write_yaml(yamlPath, &analysis, sampleRate, density.liteLevel) == 0 else {
             throw Failure(message: "could not write \(yamlPath)")
         }

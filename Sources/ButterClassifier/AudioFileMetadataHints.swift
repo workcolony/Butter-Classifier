@@ -78,9 +78,9 @@ enum AudioFileMetadataHints {
             }
 
             // Chunks are word-aligned.
-            let padded = UInt64(chunk.size + (chunk.size & 1))
-            let next = dataStart + padded
-            if next <= offset { break }
+            let padded = UInt64(chunk.size) + UInt64(chunk.size & 1)
+            let (next, overflow) = dataStart.addingReportingOverflow(padded)
+            if overflow || next <= offset { break }
             offset = next
         }
 
@@ -102,9 +102,9 @@ enum AudioFileMetadataHints {
                     parts.append(text)
                 }
             }
-            let padded = UInt64(chunk.size + (chunk.size & 1))
-            let next = dataStart + padded
-            if next <= offset { break }
+            let padded = UInt64(chunk.size) + UInt64(chunk.size & 1)
+            let (next, overflow) = dataStart.addingReportingOverflow(padded)
+            if overflow || next <= offset { break }
             offset = next
         }
         return parts
@@ -126,9 +126,9 @@ enum AudioFileMetadataHints {
                     parts.append(text)
                 }
             }
-            let padded = UInt64(chunk.size + (chunk.size & 1))
-            let next = dataStart + padded
-            if next <= offset { break }
+            let padded = UInt64(chunk.size) + UInt64(chunk.size & 1)
+            let (next, overflow) = dataStart.addingReportingOverflow(padded)
+            if overflow || next <= offset { break }
             offset = next
         }
 

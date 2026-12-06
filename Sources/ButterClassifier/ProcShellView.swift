@@ -92,6 +92,12 @@ struct ProcShellView: View {
         } message: {
             Text(errorMessage ?? "")
         }
+        .onDisappear {
+            if previewURL != nil {
+                player.stop()
+                cleanupPreview()
+            }
+        }
     }
 
     private var header: some View {
@@ -587,48 +593,61 @@ struct ProcShellView: View {
 
     private func runRoutine(preview: Bool) {
         guard let routine = selectedRoutine else { return }
+        let params = resolvedParams(for: routine)
+        let sourceURL = sample.url
+        let gainDB = inputGainDB
         run(operation: {
-            let params = resolvedParams(for: routine)
-            let out = try ProcRunner.run(
+            try ProcRunner.run(
                 routine: routine,
                 params: params,
-                sourceURL: sample.url,
+                sourceURL: sourceURL,
                 preview: preview,
-                inputGainDB: inputGainDB
+                inputGainDB: gainDB
             )
+        }, preview: preview) {
             if !preview {
                 ProcRecentStore.record(routineID: routine.id, params: params)
                 recents = ProcRecentStore.load()
             }
-            return out
-        }, preview: preview)
+        }
     }
 
     private func runScript(preview: Bool) {
+        let script = scriptText
+        let sourceURL = sample.url
+        let gainDB = inputGainDB
         run(operation: {
-            let steps = try ProcScriptParser.parse(scriptText)
+            let steps = try ProcScriptParser.parse(script)
             return try ProcRunner.runChain(
                 steps: steps,
-                sourceURL: sample.url,
+                sourceURL: sourceURL,
                 preview: preview,
-                inputGainDB: inputGainDB
+                inputGainDB: gainDB
             )
         }, preview: preview)
     }
 
     private func runPreset(_ preset: ProcPreset, preview: Bool) {
+        let steps = preset.steps
+        let suffix = ProcRunner.suffixFromPresetName(preset.name)
+        let sourceURL = sample.url
+        let gainDB = inputGainDB
         run(operation: {
             try ProcRunner.runChain(
-                steps: preset.steps,
-                sourceURL: sample.url,
+                steps: steps,
+                sourceURL: sourceURL,
                 preview: preview,
-                commitSuffix: ProcRunner.suffixFromPresetName(preset.name),
-                inputGainDB: inputGainDB
+                commitSuffix: suffix,
+                inputGainDB: gainDB
             )
         }, preview: preview)
     }
 
-    private func run(operation: @escaping () throws -> URL, preview: Bool) {
+    private func run(
+        operation: @escaping @Sendable () throws -> URL,
+        preview: Bool,
+        onSuccess: @escaping @MainActor () -> Void = {}
+    ) {
         isRunning = true
         statusMessage = preview ? "Rendering preview…" : "Committing…"
         errorMessage = nil
@@ -637,7 +656,10 @@ struct ProcShellView: View {
         Task { @MainActor in
             defer { isRunning = false }
             do {
-                let out = try operation()
+                let out = try await Task.detached(priority: .userInitiated) {
+                    try operation()
+                }.value
+                onSuccess()
                 if preview {
                     previewURL = out
                     player.load(url: out)

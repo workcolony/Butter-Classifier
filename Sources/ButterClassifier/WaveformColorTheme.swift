@@ -1040,7 +1040,15 @@ struct WaveformColorTheme: Identifiable, Equatable {
             func clearance(_ c: RGB) -> Double { onsets.map { distance($0, c) }.min() ?? 1 }
             if clearance(current) >= Self.minPlayheadClearance { return playhead }
 
-            let bg: RGB? = { if case .rgb(let r, let g, let b) = background { return (r, g, b) }; return nil }()
+            let bg: RGB? = {
+                switch background {
+                case .rgb(let r, let g, let b):
+                    return (r, g, b)
+                case .system:
+                    guard let srgb = NSColor.textBackgroundColor.usingColorSpace(.sRGB) else { return nil }
+                    return (Double(srgb.redComponent), Double(srgb.greenComponent), Double(srgb.blueComponent))
+                }
+            }()
             let candidates: [RGB] = [
                 (0.98, 0.98, 0.98), (0.20, 0.90, 1.00), (1.00, 0.30, 0.85),
                 (0.60, 1.00, 0.20), (1.00, 0.20, 0.20), (0.40, 0.62, 1.00), (0.10, 0.10, 0.10),

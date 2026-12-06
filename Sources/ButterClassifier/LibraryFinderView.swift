@@ -150,7 +150,7 @@ struct LibraryFinderView: View {
             )
         }
         .sheet(isPresented: $showAssignTagSheet, onDismiss: commitAssignDraft) {
-            if let entry = focusedEntry {
+            if focusedEntry != nil {
                 TagPickerSheet(
                     title: "TAG SAMPLE",
                     knownTags: knownTags,
@@ -572,7 +572,7 @@ struct LibraryGlyphColumn: View {
                 Rectangle()
                     .fill(Color.accentColor)
                     .frame(height: 2)
-                    .frame(maxHeight: .infinity, alignment: .top)
+                    .frame(maxHeight: .infinity, alignment: .bottom)
                     .offset(y: -cell.barHeight - 4)
             }
         }

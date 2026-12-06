@@ -22,11 +22,13 @@ struct SampleFileTableScrollHelper: NSViewRepresentable {
         nsView.expectedRowCount = expectedRowCount
         nsView.scrollToken = scrollToken
         nsView.coordinator = context.coordinator
+        guard scrollToken != context.coordinator.lastScrolledToken else { return }
         nsView.scheduleScroll()
     }
 
     final class Coordinator {
         weak var tableView: NSTableView?
+        var lastScrolledToken: Int = -1
     }
 }
 
@@ -39,24 +41,31 @@ final class TableScrollAnchorView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        guard let coordinator, scrollToken != coordinator.lastScrolledToken else { return }
         scheduleScroll()
     }
 
     func scheduleScroll() {
         guard rowIndex != nil else { return }
+        let targetToken = scrollToken
         DispatchQueue.main.async { [weak self] in
-            self?.performScroll()
+            self?.performScroll(expectedToken: targetToken)
         }
     }
 
-    private func performScroll() {
+    private func performScroll(expectedToken: Int) {
+        guard let coordinator, expectedToken == scrollToken, expectedToken != coordinator.lastScrolledToken else { return }
         guard let rowIndex, rowIndex >= 0 else { return }
 
-        let tableView = coordinator?.tableView ?? findSampleTableView()
-        coordinator?.tableView = tableView
+        let cached = coordinator.tableView.flatMap { table in
+            (table.window != nil && !(table is NSOutlineView)) ? table : nil
+        }
+        let tableView = cached ?? findSampleTableView()
+        coordinator.tableView = tableView
         guard let tableView else { return }
         guard rowIndex < tableView.numberOfRows else { return }
 
+        coordinator.lastScrolledToken = expectedToken
         tableView.scrollRowToVisible(rowIndex)
         if let scrollView = tableView.enclosingScrollView {
             let rowRect = tableView.rect(ofRow: rowIndex)
@@ -77,7 +86,7 @@ final class TableScrollAnchorView: NSView {
     private func nearestTableView(in root: NSView?) -> NSTableView? {
         var view: NSView? = root
         while let current = view {
-            if let table = current as? NSTableView {
+            if let table = current as? NSTableView, !(table is NSOutlineView) {
                 return table
             }
             for sibling in current.superview?.subviews ?? [] where sibling !== current {
@@ -95,7 +104,7 @@ final class TableScrollAnchorView: NSView {
         var largest: NSTableView?
 
         func visit(_ node: NSView) {
-            if let table = node as? NSTableView {
+            if let table = node as? NSTableView, !(table is NSOutlineView) {
                 if table.numberOfRows == expectedRowCount {
                     match = table
                 } else if largest == nil || table.numberOfRows > (largest?.numberOfRows ?? 0) {

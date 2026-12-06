@@ -35,7 +35,7 @@ final class EditorKeyboardRouter {
 
     func setEnabled(_ enabled: Bool) {
         isEnabled = enabled
-        if enabled {
+        if enabled || listRegistration != nil {
             Self.activeRouter = self
         } else if Self.activeRouter === self {
             Self.activeRouter = nil
@@ -72,24 +72,34 @@ final class EditorKeyboardRouter {
     }
 
     private func process(_ event: NSEvent) -> NSEvent? {
-        guard !Self.isTyping(in: event.window) else { return event }
+        guard let eventWindow = event.window,
+              eventWindow === NSApp.keyWindow,
+              eventWindow.sheetParent == nil,
+              eventWindow.attachedSheet == nil,
+              NSApp.modalWindow == nil,
+              !(eventWindow is NSPanel),
+              eventWindow.identifier?.rawValue.contains("Settings") != true else {
+            return event
+        }
+        guard !Self.isTyping(in: eventWindow) else { return event }
 
         let shift = event.modifierFlags.contains(.shift)
         let option = event.modifierFlags.contains(.option)
         let command = event.modifierFlags.contains(.command)
+        let control = event.modifierFlags.contains(.control)
 
         if let list = listRegistration, list.isEnabled() {
             switch event.keyCode {
-            case 126 where !command:
+            case 126 where !command && !control:
                 list.onPrevious(shift)
                 return nil
-            case 125 where !command:
+            case 125 where !command && !control:
                 list.onNext(shift)
                 return nil
-            case 123 where !isEnabled:
+            case 123 where !isEnabled && !command && !control:
                 list.onPrevious(shift)
                 return nil
-            case 124 where !isEnabled:
+            case 124 where !isEnabled && !command && !control:
                 list.onNext(shift)
                 return nil
             default:
@@ -109,7 +119,7 @@ final class EditorKeyboardRouter {
                 reg.onUndo?()
             }
             return nil
-        case 48:
+        case 48 where !command && !control:
             dispatch(EditorKeyEvent(
                 key: .tab,
                 direction: option ? -1 : 1,
@@ -126,10 +136,10 @@ final class EditorKeyboardRouter {
                 option: option
             ), registration: reg)
             return nil
-        case 123:
+        case 123 where !command && !control:
             dispatch(EditorKeyEvent(key: .arrow, direction: -1, shift: shift, option: option), registration: reg)
             return nil
-        case 124:
+        case 124 where !command && !control:
             dispatch(EditorKeyEvent(key: .arrow, direction: 1, shift: shift, option: option), registration: reg)
             return nil
         case 125 where command:
@@ -140,10 +150,10 @@ final class EditorKeyboardRouter {
             guard let sel = reg.selection.wrappedValue, sel.upperBound > sel.lowerBound else { return event }
             dispatch(EditorKeyEvent(key: .selectionBoundary, direction: 1, shift: shift, option: option), registration: reg)
             return nil
-        case 33 where !command && !option: // [
+        case 33 where !command && !option && !shift && !control: // [
             NotificationCenter.default.post(name: .butterDensityStep, object: -1)
             return nil
-        case 30 where !command && !option: // ]
+        case 30 where !command && !option && !shift && !control: // ]
             NotificationCenter.default.post(name: .butterDensityStep, object: 1)
             return nil
         default:

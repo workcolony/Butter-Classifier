@@ -46,10 +46,12 @@ enum SpectrogramSupport {
         var powers = [Float](repeating: data.minDB, count: targetFrames * bands)
 
         for frame in 0..<targetFrames {
-            let pos = Double(frame) / Double(targetFrames - 1) * Double(sourceFrames - 1)
-            let i0 = min(sourceFrames - 2, max(0, Int(floor(pos))))
-            let i1 = i0 + 1
-            let frac = Float(pos - Double(i0))
+            let pos = sourceFrames > 1
+                ? Double(frame) / Double(targetFrames - 1) * Double(sourceFrames - 1)
+                : 0
+            let i0 = sourceFrames > 1 ? min(sourceFrames - 2, max(0, Int(floor(pos)))) : 0
+            let i1 = sourceFrames > 1 ? i0 + 1 : 0
+            let frac = sourceFrames > 1 ? Float(pos - Double(i0)) : 0
             let base0 = i0 * bands
             let base1 = i1 * bands
             let out = frame * bands

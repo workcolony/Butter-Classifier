@@ -46,8 +46,9 @@ enum EditSidecar {
         }
 
         var edits = SampleEdits()
-        let onsets = numArray(root["onset_times"]).sorted()
-        if !onsets.isEmpty { edits.onsetTimes = onsets }
+        if root.keys.contains("onset_times") {
+            edits.onsetTimes = numArray(root["onset_times"]).sorted()
+        }
         edits.loopStart = num("loop_start")
         edits.loopEnd = num("loop_end")
         edits.bpmOverride = num("bpm_override")
@@ -57,17 +58,21 @@ enum EditSidecar {
 
     static func save(_ edits: SampleEdits, audioPath path: String) throws {
         var lines: [String] = []
-        if let onsets = edits.onsetTimes, !onsets.isEmpty {
-            lines.append("onset_times:")
-            for t in onsets.sorted() {
-                lines.append("- \(format(t))")
+        if let onsets = edits.onsetTimes {
+            if onsets.isEmpty {
+                lines.append("onset_times: []")
+            } else {
+                lines.append("onset_times:")
+                for t in onsets.sorted() {
+                    lines.append("- \(format(t))")
+                }
             }
         }
         if let start = edits.loopStart { lines.append("loop_start: \(format(start))") }
         if let end = edits.loopEnd { lines.append("loop_end: \(format(end))") }
         if let bpm = edits.bpmOverride { lines.append("bpm_override: \(format(bpm))") }
         if let key = edits.keyOverride?.trimmingCharacters(in: .whitespaces), !key.isEmpty {
-            lines.append("key: \(key)")
+            lines.append("key: \(TagSidecar.yamlScalar(key))")
         }
         if lines.isEmpty {
             try? FileManager.default.removeItem(at: url(forAudioPath: path))
@@ -82,6 +87,6 @@ enum EditSidecar {
     }
 
     private static func format(_ value: Double) -> String {
-        String(format: "%.6g", value)
+        String(format: "%.6f", value)
     }
 }

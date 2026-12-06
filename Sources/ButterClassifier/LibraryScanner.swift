@@ -12,6 +12,11 @@ enum LibraryScanner {
     private static let hydrateBatchSize = 64
     private static let hydrateSaveInterval = 128
 
+    private struct DiscoveryResult: Sendable {
+        var files: [DiscoveredFile]
+        var accessibleFolders: Set<String>
+    }
+
     private struct DiscoveredFile: Sendable {
         var path: String
         var name: String
@@ -94,12 +99,13 @@ enum LibraryScanner {
         _ = userVocabulary
         let folders = (try? context.fetch(FetchDescriptor<WatchedFolder>())) ?? []
         let existing = (try? context.fetch(FetchDescriptor<SampleFile>())) ?? []
-        var byPath = Dictionary(uniqueKeysWithValues: existing.map { ($0.path, $0) })
+        var byPath = Dictionary(existing.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
         let folderPaths = folders.map { (path: $0.path, url: $0.url) }
 
-        let discovered = await Task.detached(priority: .utility) {
+        let discovery = await Task.detached(priority: .utility) {
             discoverFiles(in: folderPaths)
         }.value
+        let discovered = discovery.files
 
         let total = discovered.count
         onProgress?(0, total)
@@ -165,7 +171,9 @@ enum LibraryScanner {
 
         let watchedPaths = Set(folders.map(\.path))
         for (path, sample) in byPath {
-            if !seen.contains(path) || !watchedPaths.contains(sample.watchedFolderPath) {
+            let folderRemoved = !watchedPaths.contains(sample.watchedFolderPath)
+            let folderAccessible = discovery.accessibleFolders.contains(sample.watchedFolderPath)
+            if folderRemoved || (folderAccessible && !seen.contains(path)) {
                 context.delete(sample)
             }
         }
@@ -195,7 +203,7 @@ enum LibraryScanner {
         guard total > 0 else { return }
         onProgress?(0, total)
 
-        let byPath = Dictionary(uniqueKeysWithValues: samples.map { ($0.path, $0) })
+        let byPath = Dictionary(samples.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
         let jobs = samples.map {
             HydrateJob(
                 path: $0.path,
@@ -317,9 +325,18 @@ enum LibraryScanner {
         case .unchanged:
             break
         case .missing:
-            if sample.isAnalyzed {
+            if sample.isAnalyzed || sample.yamlModifiedAt != nil || sample.duration != nil {
                 sample.isAnalyzed = false
                 sample.yamlModifiedAt = nil
+                sample.duration = nil
+                sample.bpm = nil
+                sample.keyEst = nil
+                sample.loudnessLUFS = nil
+                sample.kickiness = nil
+                sample.swing8th = nil
+                sample.swing16th = nil
+                sample.pitchSalience = nil
+                sample.sampleRate = nil
             }
             LibraryFeatures.applyDefaults(to: sample)
         case .applied(let cache):
@@ -366,7 +383,12 @@ enum LibraryScanner {
         case .unchanged:
             break
         case .missing:
-            guard sample.editsModifiedAt != nil else { break }
+            guard sample.editsModifiedAt != nil
+                || sample.editBpmOverride != nil
+                || sample.editKeyOverride != nil
+                || sample.editLoopStart != nil
+                || sample.editLoopEnd != nil
+                || !sample.editOnsetTimes.isEmpty else { break }
             sample.editsModifiedAt = nil
             sample.editBpmOverride = nil
             sample.editKeyOverride = nil
@@ -383,9 +405,10 @@ enum LibraryScanner {
         }
     }
 
-    private static func discoverFiles(in folders: [(path: String, url: URL)]) -> [DiscoveredFile] {
+    private static func discoverFiles(in folders: [(path: String, url: URL)]) -> DiscoveryResult {
         let fm = FileManager.default
         var out: [DiscoveredFile] = []
+        var accessibleFolders = Set<String>()
         out.reserveCapacity(4096)
 
         for folder in folders {
@@ -394,6 +417,7 @@ enum LibraryScanner {
                 includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey],
                 options: [.skipsHiddenFiles, .skipsPackageDescendants]
             ) else { continue }
+            accessibleFolders.insert(folder.path)
 
             for case let url as URL in enumerator {
                 // Extension check before resourceValues to skip YAML/tag sidecars fast.
@@ -412,7 +436,7 @@ enum LibraryScanner {
                 ))
             }
         }
-        return out
+        return DiscoveryResult(files: out, accessibleFolders: accessibleFolders)
     }
 
     /// Re-reads the sample's YAML sidecar if it changed since we last parsed it.
@@ -527,22 +551,26 @@ enum LibraryScanner {
         )
         guard !incoming.isEmpty else { return }
 
+        let tagsExists = FileManager.default.fileExists(atPath: TagSidecar.url(forAudioPath: sample.path).path)
         let doc = TagSidecar.loadDocument(fromAudioPath: sample.path)
+        let existingTags = tagsExists ? doc.tags : sample.tags
         let kept = (doc.suggested ?? []).filter { !TagSuggester.isMetadataSource($0.source) }
         let merged = TagSuggester.mergeStoredSuggestions(
             kept: kept,
             incoming: incoming,
-            existingTags: doc.tags.isEmpty ? sample.tags : doc.tags,
+            existingTags: existingTags,
             preset: preset,
             userVocabulary: userVocabulary
         )
-        let tags = doc.tags.isEmpty ? sample.tags : doc.tags
         try? TagSidecar.save(
-            tags: tags,
+            tags: existingTags,
             suggested: merged,
             audioPath: sample.path,
             markSuggestedSection: true
         )
+        if tagsExists {
+            sample.tags = existingTags
+        }
         sample.tagsModifiedAt = TagSidecar.modificationDate(forAudioPath: sample.path)
     }
 
@@ -573,8 +601,9 @@ enum LibraryScanner {
             userVocabulary: userVocabulary,
             mode: .full
         )
+        let tagsExists = FileManager.default.fileExists(atPath: TagSidecar.url(forAudioPath: sample.path).path)
         let doc = TagSidecar.loadDocument(fromAudioPath: sample.path)
-        let tags = doc.tags.isEmpty ? sample.tags : doc.tags
+        let tags = tagsExists ? doc.tags : sample.tags
         let suggestions: [TagSuggestionItem]
         if incoming.isEmpty {
             suggestions = doc.suggested ?? []
@@ -587,6 +616,9 @@ enum LibraryScanner {
             audioPath: sample.path,
             markSuggestedSection: true
         )
+        if tagsExists {
+            sample.tags = tags
+        }
         sample.tagsModifiedAt = TagSidecar.modificationDate(forAudioPath: sample.path)
     }
 
@@ -595,7 +627,12 @@ enum LibraryScanner {
     static func refreshEdits(for sample: SampleFile) -> Bool {
         let modified = EditSidecar.modificationDate(forAudioPath: sample.path)
         guard let modified else {
-            guard sample.editsModifiedAt != nil else { return false }
+            guard sample.editsModifiedAt != nil
+                || sample.editBpmOverride != nil
+                || sample.editKeyOverride != nil
+                || sample.editLoopStart != nil
+                || sample.editLoopEnd != nil
+                || !sample.editOnsetTimes.isEmpty else { return false }
             sample.editsModifiedAt = nil
             sample.editBpmOverride = nil
             sample.editKeyOverride = nil

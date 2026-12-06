@@ -57,7 +57,7 @@ enum TagSuggester {
     )
 
     private static let drumNumberTokens = Set(["808", "909", "606", "707", "303"])
-    private static var cachedTokenRules: TokenRules?
+    private static let cachedTokenRules: TokenRules = loadTokenRulesOnce()
 
     // MARK: - Public
 
@@ -426,10 +426,15 @@ enum TagSuggester {
     }
 
     private static func loadTokenRules() -> TokenRules {
-        if let cachedTokenRules { return cachedTokenRules }
+        cachedTokenRules
+    }
 
+    private static func loadTokenRulesOnce() -> TokenRules {
         var candidateURLs: [URL] = []
         if let url = Bundle.main.url(forResource: "tag-token-rules", withExtension: "json") {
+            candidateURLs.append(url)
+        }
+        if let url = Bundle.module.url(forResource: "tag-token-rules", withExtension: "json") {
             candidateURLs.append(url)
         }
         if let resourceURL = Bundle.main.resourceURL {
@@ -446,12 +451,10 @@ enum TagSuggester {
                   let rules = try? JSONDecoder().decode(TokenRules.self, from: data) else {
                 continue
             }
-            cachedTokenRules = rules
             return rules
         }
 
-        cachedTokenRules = fallbackTokenRules()
-        return cachedTokenRules!
+        return fallbackTokenRules()
     }
 
     private static func fallbackTokenRules() -> TokenRules {

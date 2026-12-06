@@ -13,9 +13,21 @@ Protocol (all stdout lines are also streamed to the app's log):
   out: <<<BC_READY>>>                      once imports are done
   out: <<<BC_DONE>>> {"path": ..., "ok": true|false, "error": "..."?}
 """
-import sys
-import os
+import gc
 import json
+import os
+import sys
+
+# Reserve original stdout strictly for JSON/sentinel protocol lines; redirect all
+# print() / library stdout chatter to stderr so framing cannot be corrupted.
+_PROTO_OUT = sys.stdout
+sys.stdout = sys.stderr
+
+
+def _send_proto(msg):
+    _PROTO_OUT.write(msg + "\n")
+    _PROTO_OUT.flush()
+
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import audio_analyzer  # noqa: E402  (heavy: librosa, essentia, numba JIT)
@@ -24,8 +36,6 @@ import audio_analyzer  # noqa: E402  (heavy: librosa, essentia, numba JIT)
 def warm_up():
     """Analyze a short synthetic clip so librosa's lazy imports and numba JIT happen
     before the first real file (otherwise the first file takes several times longer)."""
-    import contextlib
-    import io
     import tempfile
     import numpy as np
     import soundfile as sf
@@ -35,8 +45,7 @@ def warm_up():
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "warmup.wav")
         sf.write(path, y, sr)
-        with contextlib.redirect_stdout(io.StringIO()):
-            audio_analyzer.analyze_file(path, onset_mode="leveled")
+        audio_analyzer.analyze_file(path, onset_mode="leveled")
 
 
 def _peek_analyzer(yaml_path):
@@ -58,9 +67,9 @@ def _peek_analyzer(yaml_path):
 try:
     warm_up()
 except Exception as e:  # a failed warm-up only costs speed
-    print(f"warm-up skipped: {type(e).__name__}: {e}", flush=True)
+    print(f"warm-up skipped: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
 
-print("<<<BC_READY>>>", flush=True)
+_send_proto("<<<BC_READY>>>")
 
 for line in sys.stdin:
     line = line.strip()
@@ -76,7 +85,7 @@ for line in sys.stdin:
                 onset_density=req.get("density") or "MED",
                 onset_mode=req.get("onset_mode") or "standard",
             )
-            print("<<<BC_DONE>>> " + json.dumps({"path": path, "ok": True, "onsets": onsets}), flush=True)
+            _send_proto("<<<BC_DONE>>> " + json.dumps({"path": path, "ok": True, "onsets": onsets}))
             continue
         yaml_path = path + ".yaml"
         previous_analyzer = None
@@ -86,27 +95,25 @@ for line in sys.stdin:
                 # Analyze never overwrites; Re-analyze passes force=true.
                 name = os.path.basename(path)
                 label = previous_analyzer or "unknown"
-                print(f"skipped {name}: existing {label} sidecar; Re-analyze to replace", flush=True)
-                print("<<<BC_DONE>>> " + json.dumps({
+                print(f"skipped {name}: existing {label} sidecar; Re-analyze to replace", file=sys.stderr, flush=True)
+                _send_proto("<<<BC_DONE>>> " + json.dumps({
                     "path": path, "ok": True, "skipped": True, "existing_analyzer": label,
-                }), flush=True)
+                }))
                 continue
-            # App already logged replace intent; worker just clears for rewrite.
-            os.remove(yaml_path)
-        if not os.path.exists(yaml_path):
-            audio_analyzer.process_audio_file(
-                path,
-                yaml_path,
-                bpm_override=req.get("bpm"),
-                quick=bool(req.get("quick", False)),
-                onset_density=req.get("density") or "MED",
-                onset_mode=req.get("onset_mode") or "standard",
-                onset_times=req.get("onsets"),
-            )
-        result = {"path": path, "ok": os.path.exists(yaml_path)}
-        if previous_analyzer and req.get("force"):
+        wrote = bool(audio_analyzer.process_audio_file(
+            path,
+            yaml_path,
+            bpm_override=req.get("bpm"),
+            quick=bool(req.get("quick", False)),
+            onset_density=req.get("density") or "MED",
+            onset_mode=req.get("onset_mode") or "standard",
+            onset_times=req.get("onsets"),
+        ))
+        result = {"path": path, "ok": wrote}
+        if wrote and previous_analyzer and req.get("force"):
             result["replaced_analyzer"] = previous_analyzer
+        gc.collect()
     except Exception as e:  # keep the worker alive no matter what
         result = {"path": path, "ok": False, "error": f"{type(e).__name__}: {e}"}
-    sys.stdout.flush()
-    print("<<<BC_DONE>>> " + json.dumps(result), flush=True)
+    sys.stderr.flush()
+    _send_proto("<<<BC_DONE>>> " + json.dumps(result))

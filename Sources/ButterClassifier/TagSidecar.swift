@@ -28,8 +28,13 @@ enum TagSidecar {
             return Document(tags: [], suggested: nil)
         }
 
-        let tags = (root["tags"] as? [Any])?
-            .compactMap { $0 as? String }
+        let tags: [String] = (root["tags"] as? [Any])?
+            .compactMap { item in
+                if let s = item as? String { return s }
+                if let i = item as? Int { return String(i) }
+                if let d = item as? Double { return String(d) }
+                return nil
+            }
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty } ?? []
 
@@ -62,12 +67,12 @@ enum TagSidecar {
 
     static func save(_ tags: [String], audioPath path: String) throws {
         let doc = loadDocument(fromAudioPath: path)
-        try save(tags: tags, suggested: doc.suggested ?? [], audioPath: path)
+        try save(tags: tags, suggested: doc.suggested ?? [], audioPath: path, markSuggestedSection: doc.suggested != nil)
     }
 
     static func saveSuggested(_ suggested: [TagSuggestionItem], audioPath path: String) throws {
         let doc = loadDocument(fromAudioPath: path)
-        try save(tags: doc.tags, suggested: suggested, audioPath: path)
+        try save(tags: doc.tags, suggested: suggested, audioPath: path, markSuggestedSection: doc.suggested != nil)
     }
 
     static func save(tags: [String], suggested: [TagSuggestionItem], audioPath path: String, markSuggestedSection: Bool = false) throws {
@@ -77,7 +82,7 @@ enum TagSidecar {
             lines = ["tags: []"]
         } else {
             for tag in cleanedTags {
-                lines.append("- \(tag)")
+                lines.append("- \(yamlScalar(tag))")
             }
         }
 
@@ -106,9 +111,26 @@ enum TagSidecar {
         loadDocument(fromAudioPath: path).suggested != nil
     }
 
-    private static func yamlScalar(_ value: String) -> String {
-        if value.range(of: #"[:#\[\]{}+]"#, options: .regularExpression) != nil {
-            return "\"\(value.replacingOccurrences(of: "\"", with: "\\\""))\""
+    static func yamlScalar(_ value: String) -> String {
+        let lower = value.lowercased()
+        let reserved: Set<String> = ["true", "false", "yes", "no", "on", "off", "y", "n", "null", "~", ".nan", ".inf", "+.inf", "-.inf"]
+        let leadingIndicators = CharacterSet(charactersIn: "-?:,[]{}#&*!|>'\"%@`")
+        let needsQuotes = value.isEmpty
+            || value.trimmingCharacters(in: .whitespacesAndNewlines) != value
+            || value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+            || value.range(of: #"[:#\[\]{},\"\\]"#, options: .regularExpression) != nil
+            || (value.unicodeScalars.first.map { leadingIndicators.contains($0) } ?? false)
+            || reserved.contains(lower)
+            || Double(value) != nil
+            || Int(value) != nil
+        if needsQuotes {
+            let escaped = value
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+                .replacingOccurrences(of: "\n", with: "\\n")
+                .replacingOccurrences(of: "\r", with: "\\r")
+                .replacingOccurrences(of: "\t", with: "\\t")
+            return "\"\(escaped)\""
         }
         return value
     }

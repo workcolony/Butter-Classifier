@@ -119,6 +119,9 @@ struct WaveformDrawStats: Equatable {
     var rmsMax: Double = 1
     var centroidMin: Double = 0
     var centroidMax: Double = 1
+    var contrastMin: Double = 0
+    var contrastMax: Double = 1
+    var chromaSmoothIsFlat: Bool = true
 }
 
 /// Everything needed to draw any waveform mode for one sample.
@@ -139,6 +142,7 @@ struct WaveformRenderModel: Equatable {
     /// SSP/lite Timbre Glass HSL (band energy → hue, RMS → lightness).
     var timbreSmooth: [(hue: Double, saturation: Double, lightness: Double)]
     var spectrogram: SpectrogramData
+    var spectrogramFingerprint: UInt64 = 0
     var drawStats: WaveformDrawStats
 
     static let empty = WaveformRenderModel(
@@ -196,6 +200,7 @@ struct WaveformRenderModel: Equatable {
             && lhs.spectrogram.duration == rhs.spectrogram.duration
             && lhs.spectrogram.minDB == rhs.spectrogram.minDB
             && lhs.spectrogram.maxDB == rhs.spectrogram.maxDB
+            && lhs.spectrogramFingerprint == rhs.spectrogramFingerprint
     }
 
     static func loadWaveformOnly(url: URL, mode: WaveformMode) async -> WaveformRenderModel {
@@ -263,6 +268,7 @@ struct WaveformRenderModel: Equatable {
             chromaSmooth: [],
             timbreSmooth: [],
             spectrogram: spectrogram,
+            spectrogramFingerprint: settings.fingerprint,
             drawStats: WaveformDrawStats()
         )
     }
@@ -307,7 +313,9 @@ struct WaveformRenderModel: Equatable {
         let drawStats = makeDrawStats(
             rms: spectral.rms,
             spectralCentroids: spectral.spectralCentroids,
-            chroma: spectral.chroma
+            spectralContrast: spectral.spectralContrast,
+            chroma: spectral.chroma,
+            chromaSmooth: spectral.chromaSmooth
         )
         return WaveformRenderModel(
             duration: resolvedDuration,
@@ -330,7 +338,9 @@ struct WaveformRenderModel: Equatable {
     private static func makeDrawStats(
         rms: [Double],
         spectralCentroids: [Double],
-        chroma: [[Double]]
+        spectralContrast: [Double],
+        chroma: [[Double]],
+        chromaSmooth: [(hue: Double, saturation: Double, lightness: Double)]
     ) -> WaveformDrawStats {
         var stats = WaveformDrawStats()
         stats.chromaMax = chroma.flatMap { $0 }.max() ?? 1
@@ -339,6 +349,19 @@ struct WaveformRenderModel: Equatable {
         stats.centroidMax = spectralCentroids.max() ?? 1
         if stats.centroidMax <= stats.centroidMin {
             stats.centroidMax = stats.centroidMin + 1
+        }
+        stats.contrastMin = spectralContrast.min() ?? 0
+        stats.contrastMax = max(spectralContrast.max() ?? 1, stats.contrastMin + 1e-9)
+        if chromaSmooth.count > 2 {
+            let n = Double(chromaSmooth.count)
+            let mean = chromaSmooth.reduce(0.0) { $0 + $1.lightness } / n
+            let variance = chromaSmooth.reduce(0.0) { acc, frame in
+                let d = frame.lightness - mean
+                return acc + d * d
+            } / n
+            stats.chromaSmoothIsFlat = sqrt(variance) < 0.02
+        } else {
+            stats.chromaSmoothIsFlat = true
         }
         return stats
     }

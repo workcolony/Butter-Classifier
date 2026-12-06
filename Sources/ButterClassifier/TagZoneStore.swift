@@ -47,7 +47,7 @@ final class TagZoneStore: ObservableObject {
     }
 
     func updateSelected(_ mutate: (inout TagZonePreset) -> Void) {
-        guard !presets.isEmpty else { return }
+        guard presets.indices.contains(selectedIndex) else { return }
         var p = selected
         mutate(&p)
         presets[selectedIndex] = p
@@ -60,7 +60,9 @@ final class TagZoneStore: ObservableObject {
     }
 
     func addPreset(cloning index: Int? = nil) {
-        let base = index.map { presets[$0] } ?? presets.first ?? TagZonePreset(name: "everything")
+        let base = index.flatMap { presets.indices.contains($0) ? presets[$0] : nil }
+            ?? presets.first
+            ?? TagZonePreset(name: "everything")
         var copy = base
         copy.id = UUID()
         copy.name = uniqueName(base.name == "everything" ? "preset" : "\(base.name) copy")
@@ -81,7 +83,9 @@ final class TagZoneStore: ObservableObject {
     }
 
     func deleteSelected() {
-        guard presets.count > 1, presets[selectedIndex].name != "everything" else { return }
+        guard presets.count > 1,
+              presets.indices.contains(selectedIndex),
+              presets[selectedIndex].name != "everything" else { return }
         presets.remove(at: selectedIndex)
         selectedIndex = min(selectedIndex, presets.count - 1)
         scheduleSave()
@@ -111,7 +115,8 @@ final class TagZoneStore: ObservableObject {
     }
 
     private static func loadBundledDefault() -> TagZonePreset? {
-        guard let url = Bundle.main.url(forResource: "default-tagzone-preset", withExtension: "json"),
+        guard let url = Bundle.main.url(forResource: "default-tagzone-preset", withExtension: "json")
+            ?? Bundle.module.url(forResource: "default-tagzone-preset", withExtension: "json"),
               let data = try? Data(contentsOf: url),
               let preset = try? JSONDecoder().decode(TagZonePreset.self, from: data) else {
             return nil

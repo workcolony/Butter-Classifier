@@ -75,6 +75,8 @@ enum STFTSpectrogram {
         defer { vDSP_destroy_fftsetup(setup) }
 
         let window = makeWindow(kind: windowKind, fftSize: fftSize)
+        let windowSum = max(Float(1e-6), window.reduce(0, +))
+        let powerScale = 1.0 / (windowSum * windowSum)
 
         let nBins = fftSize / 2 + 1
         let filterbank = melFilterbank(
@@ -133,16 +135,17 @@ enum STFTSpectrogram {
                 }
             }
 
-            let scale = 1.0 / Float(fftSize)
             for i in 0..<nBins {
-                spectrum[i] *= scale
+                spectrum[i] *= powerScale
             }
 
             for m in 0..<bandCount {
                 var sum: Float = 0
-                let row = filterbank[m]
-                for k in 0..<nBins where row[k] > 0 {
-                    sum += row[k] * spectrum[k]
+                let band = filterbank[m]
+                let wCount = band.weights.count
+                let baseBin = band.firstBin
+                for j in 0..<wCount {
+                    sum += band.weights[j] * spectrum[baseBin + j]
                 }
                 melRow[m] = sum
                 if sum > globalMax { globalMax = sum }
@@ -185,24 +188,27 @@ enum STFTSpectrogram {
         )
     }
 
+    private struct SparseMelBand {
+        var firstBin: Int
+        var weights: [Float]
+    }
+
     private static func melFilterbank(
         sampleRate: Double,
         nFFT: Int,
         nMels: Int,
         fMin: Double,
         fMax: Double
-    ) -> [[Float]] {
+    ) -> [SparseMelBand] {
         let nBins = nFFT / 2 + 1
         let edges = SpectrogramSupport.melFrequencies(count: nMels + 2, fMin: fMin, fMax: fMax)
         guard edges.count == nMels + 2 else {
-            return Array(repeating: Array(repeating: Float(0), count: nBins), count: nMels)
+            return Array(repeating: SparseMelBand(firstBin: 0, weights: []), count: nMels)
         }
 
         let fftFreqs = (0..<nBins).map { Double($0) * sampleRate / Double(nFFT) }
-        var weights = Array(
-            repeating: [Float](repeating: 0, count: nBins),
-            count: nMels
-        )
+        var bands: [SparseMelBand] = []
+        bands.reserveCapacity(nMels)
 
         for m in 0..<nMels {
             let left = edges[m]
@@ -210,15 +216,31 @@ enum STFTSpectrogram {
             let right = edges[m + 2]
             let rise = max(center - left, 1e-12)
             let fall = max(right - center, 1e-12)
+            var firstBin = nBins
+            var lastBin = -1
+            var dense = [Float](repeating: 0, count: nBins)
             for k in 0..<nBins {
                 let f = fftFreqs[k]
+                let w: Float
                 if f >= left && f <= center {
-                    weights[m][k] = Float((f - left) / rise)
+                    w = Float((f - left) / rise)
                 } else if f > center && f <= right {
-                    weights[m][k] = Float((right - f) / fall)
+                    w = Float((right - f) / fall)
+                } else {
+                    continue
+                }
+                if w > 0 {
+                    dense[k] = w
+                    if k < firstBin { firstBin = k }
+                    if k > lastBin { lastBin = k }
                 }
             }
+            if lastBin >= firstBin {
+                bands.append(SparseMelBand(firstBin: firstBin, weights: Array(dense[firstBin...lastBin])))
+            } else {
+                bands.append(SparseMelBand(firstBin: 0, weights: []))
+            }
         }
-        return weights
+        return bands
     }
 }

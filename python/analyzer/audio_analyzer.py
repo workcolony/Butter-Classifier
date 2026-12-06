@@ -183,7 +183,7 @@ def refine_onsets(y, sr, onsets, bands=None):
             deduped.append(t)
     return deduped
 
-def leveled_band_rise(y, sr):
+def leveled_band_rise(y, sr, keep_bands=True):
     """
     Per-band leveled rise curves. Returns (rise[band, frame] in dB, floored
     level[band, frame] in dB, per-band (filtered signal, peak-hold s) for refinement).
@@ -195,14 +195,22 @@ def leveled_band_rise(y, sr):
     hop = max(1, int(sr * ONSET_HOP))
     win = 2 * hop
     lag = max(1, int(round(ONSET_RISE_LAG / ONSET_HOP)))
+    min_len = max(win, 30)
+    if len(y) < min_len:
+        empty_rises = np.zeros((len(ONSET_BANDS), 1))
+        empty_levels = np.full((len(ONSET_BANDS), 1), ONSET_ABS_FLOOR_DB)
+        empty_bands = [(np.zeros(len(y), dtype=np.float32), hold) for _, _, hold in ONSET_BANDS] if keep_bands else None
+        return empty_rises, empty_levels, empty_bands
     n_frames = max(1, (len(y) - win) // hop + 1)
-    rises, levels, bands = [], [], []
+    rises, levels = [], []
+    bands = [] if keep_bands else None
     for lo_hz, hi_hz, hold in ONSET_BANDS:
         nyq = sr / 2
         if lo_hz >= nyq * 0.9:
             rises.append(np.zeros(n_frames))
             levels.append(np.full(n_frames, ONSET_ABS_FLOOR_DB))
-            bands.append((np.zeros(len(y)), hold))
+            if keep_bands:
+                bands.append((np.zeros(len(y), dtype=np.float32), hold))
             continue
         if hi_hz is None or hi_hz >= nyq * 0.95:
             sos = butter_design(4, lo_hz / nyq, btype='high', output='sos')
@@ -213,10 +221,12 @@ def leveled_band_rise(y, sr):
         db = 10 * np.log10(sq.mean(axis=1) + 1e-12)
         db = np.maximum(db, max(db.max() - ONSET_LEVEL_RANGE_DB, ONSET_ABS_FLOOR_DB))
         rise = np.zeros(n_frames)
-        rise[:-lag] = db[lag:] - db[:-lag]
+        if n_frames > lag:
+            rise[:-lag] = db[lag:] - db[:-lag]
         rises.append(np.maximum(rise, 0.0))
         levels.append(db)
-        bands.append((yb, hold))
+        if keep_bands:
+            bands.append((yb.astype(np.float32), hold))
     return np.array(rises), np.array(levels), bands
 
 def detect_onsets(y, sr, detector_onsets, density='MED', mode='standard'):
@@ -229,7 +239,7 @@ def detect_onsets(y, sr, detector_onsets, density='MED', mode='standard'):
     density = density.upper() if isinstance(density, str) and density.upper() in ONSET_DENSITIES else 'MED'
     min_rise, min_gap = ONSET_MIN_RISE_DB[density], ONSET_MIN_GAP[density]
     band_rise, band_gap = ONSET_BAND_MIN_RISE_DB[density], ONSET_BAND_MIN_GAP[density]
-    rises, levels, bands = leveled_band_rise(y, sr)
+    rises, levels, bands = leveled_band_rise(y, sr, keep_bands=(mode == 'leveled'))
     combined = rises.max(axis=0)
     best_band = rises.argmax(axis=0)
     n = len(combined)
@@ -271,6 +281,8 @@ def detect_file_onsets(filepath, onset_density='MED', onset_mode='standard'):
     analysis or a sidecar — for the onset tuner's preview."""
     y_native, sr_native = librosa.load(filepath, sr=None, mono=True)
     y_native = np.nan_to_num(y_native, nan=0.0, posinf=0.0, neginf=0.0)
+    if y_native.size == 0 or float(np.max(np.abs(y_native))) > MAX_ABS_SAMPLE:
+        return []
     y_onset = y_native if sr_native == ONSET_RATE_SR else librosa.resample(
         y_native, orig_sr=sr_native, target_sr=ONSET_RATE_SR)
     raw_onsets, _ = OnsetRate()(e_array(y_onset))
@@ -288,6 +300,9 @@ def calculate_swing(all_onsets, tempo):
     Returns:
         tuple: (swing_8th, strong_swing_8th, swing_16th, strong_swing_16th)
     """
+    if len(all_onsets) == 0 or not np.isfinite(tempo) or tempo <= 0:
+        return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0
+
     weak_8th_count = 0
     weak_16th_count = 0
 
@@ -403,7 +418,7 @@ def bpm_from_filename(s: str) -> float:
 def analyze_file(filepath, bpm_override=None, onset_density='MED', onset_mode='standard', onset_times=None):
     print("--- RUNNING LATEST SCRIPT VERSION ---") # <--- ADD THIS LINE
 
-    print(f'\analyze_file file: {filepath}')
+    print(f'\nanalyze_file file: {filepath}')
 
     # Get the file creation date
     stat = os.stat(filepath)
@@ -446,33 +461,31 @@ def analyze_file(filepath, bpm_override=None, onset_density='MED', onset_mode='s
     # Checking if the audio is mono, stereo or multi-channel
     if y.ndim == 1:
         print("\tThis is a mono signal.")
-    elif y.ndim == 2 and y.shape[0] == 2:
-        print("\tThis is a stereo signal.")
-        # Convert stereo to mono for further analysis
+    elif y.ndim > 1:
+        print(f"\tThis is a {y.shape[0]}-channel signal; downmixing to mono.")
         y = librosa.to_mono(y)
-    else:
-        print("\tThis is a multi-channel file, and we're not equipped to handle it.")
-        return None
 
     if duration < 0.1:
         print("\tFile is too short for analysis. Using default values.")
         # Return a structure with empty or zeroed values consistent with the full analysis
         return {
-            'file': filepath, 'modified_date': modified_date, 'duration': 0.0, 'adjusted_hop_size': 0,
+            'file': filepath, 'modified_date': modified_date, 'duration': round(float(duration), sig_digits), 'adjusted_hop_size': 0,
             'adjusted_frame_size': 0, 'sample_rate': sr, 'onset_infos': [], 'pitch_salience': 0.0,
             'kickiness': 0.0, 'bpm_est': 0.0, 'rms': [], 'avg_swing_8th': 0.0, 'avg_swing_16th': 0.0,
             'std_swing_8th': 0.0, 'std_swing_16th': 0.0, 'avg_offset_quarter': 0.0, 'std_offset_quarter': 0.0,
             'weak_8th_count': 0, 'weak_16th_count': 0, 'avg_tempogram_ratio': [], 'spectral_centroids': [],
             'spectral_contrast': [], 'spectral_flatness': [], 'chroma': [], 'chroma_cens': [], 'chroma_smooth': [],
             'timbre_smooth': [], 'key_est': None,
-            'cepstral_coefficients': [], 'onset_times': [], 'autocorrelation_periods': [],
+            'cepstral_coefficients': [], 'onset_times': [], 'onset_density': onset_density,
+            'onset_mode': onset_mode, 'analyzer': 'butter' if onset_times is None else 'butter+lite',
+            'autocorrelation_periods': [],
             'autocorrelation_strengths': [], 'mfcc': [], 'spectral_rolloff': [], 'zero_crossing_rate': [],
             'hpcp': [], 'integrated_loudness_ebur128': 0.0
         }
 
     # Adjust frame sizes for short files
     frame_size = 2048  # Default frame size
-    adjusted_frame_size = min(frame_size, int(sr * duration / 10))
+    adjusted_frame_size = max(64, min(frame_size, int(sr * duration / 10)))
     adjusted_frame_size = 2**int(np.log2(adjusted_frame_size)) # coeerces to the nearest power of 2
     adjusted_hop_size = int(adjusted_frame_size / 2)
 
@@ -483,7 +496,7 @@ def analyze_file(filepath, bpm_override=None, onset_density='MED', onset_mode='s
     tempogram_ratio = librosa.feature.tempogram_ratio(tg=tempogram, sr=sr)
     avg_tempogram_ratio = np.mean(np.array(tempogram_ratio), axis=1)
 
-    avg_tempo = bpm_from_filename(filepath) or tempo.tolist()[0]
+    avg_tempo = bpm_override or bpm_from_filename(os.path.basename(filepath)) or tempo.tolist()[0]
 
     print('a',end='')
 
@@ -492,7 +505,8 @@ def analyze_file(filepath, bpm_override=None, onset_density='MED', onset_mode='s
     rms = trunc(librosa.feature.rms(y=y, frame_length=adjusted_frame_size, hop_length=adjusted_hop_size), decs=sig_digits)
     avg_rms = np.mean(np.array(rms), axis=1)[0]
     spectral_centroids = trunc(librosa.feature.spectral_centroid(y=y, sr=sr, n_fft=adjusted_frame_size, hop_length=adjusted_hop_size), decs=sig_digits)
-    spectral_contrast = trunc(librosa.feature.spectral_contrast(y=y, n_fft=adjusted_frame_size, hop_length=adjusted_hop_size), decs=sig_digits)
+    contrast_bands = min(6, max(1, int(np.floor(np.log2(max(2.0, (sr * 0.49) / 200.0))))))
+    spectral_contrast = trunc(librosa.feature.spectral_contrast(y=y, sr=sr, n_fft=adjusted_frame_size, hop_length=adjusted_hop_size, n_bands=contrast_bands), decs=sig_digits)
     spectral_flatness = trunc(librosa.feature.spectral_flatness(y=y, n_fft=adjusted_frame_size, hop_length=adjusted_hop_size), decs=sig_digits)
 
     # Cepstrum analysis - useful for pitch tracking and harmonic analysis
@@ -586,11 +600,10 @@ def analyze_file(filepath, bpm_override=None, onset_density='MED', onset_mode='s
     kickiness = estimate_kickiness(y, sr)
     
     print_colorfully(avg_rms, color='yellow')
-    pitch_salience_weighted_rms = (get_pitch_salience_weighted_rms(y, sr) / avg_rms) * 100 
+    pitch_salience_weighted_rms = (get_pitch_salience_weighted_rms(y, sr) / avg_rms) * 100 if avg_rms > 1e-12 else 0.0
     print('\tpitch_salience_weighted_rms', pitch_salience_weighted_rms)
 
     # Chroma filter, harmonic extraction, and smoothing (Pitch Glass).
-    chroma_orig = librosa.feature.chroma_cqt(y=y, sr=sr,  hop_length=adjusted_hop_size)
     y_harm = librosa.effects.harmonic(y=y, margin=8)
     chroma_harm = librosa.feature.chroma_cqt(y=y_harm, sr=sr, hop_length=adjusted_hop_size)
     chroma_filter = np.minimum(chroma_harm, librosa.decompose.nn_filter(chroma_harm, aggregate=np.median, metric='cosine'))
@@ -621,13 +634,17 @@ def analyze_file(filepath, bpm_override=None, onset_density='MED', onset_mode='s
     try:
         windowing = ess.Windowing(type='hann')
         spectrum = ess.Spectrum()
-        mfcc_algo = ess.MFCC()
+        mfcc_algo = ess.MFCC(
+            inputSize=adjusted_frame_size // 2 + 1,
+            sampleRate=float(sr),
+            highFrequencyBound=min(11000.0, float(sr) / 2.0),
+        )
         
         mfcc_frames = []
         for frame in ess.FrameGenerator(y_essentia, frameSize=adjusted_frame_size, hopSize=adjusted_hop_size):
             windowed_frame = windowing(frame)
             spectrum_frame = spectrum(windowed_frame)
-            mfcc_frame, _ = mfcc_algo(spectrum_frame)
+            _, mfcc_frame = mfcc_algo(spectrum_frame)
             mfcc_frames.append(mfcc_frame)
         
         if mfcc_frames:
@@ -641,7 +658,7 @@ def analyze_file(filepath, bpm_override=None, onset_density='MED', onset_mode='s
     
     # 2. Spectral Rolloff - Frame-based processing
     try:
-        rolloff_algo = ess.RollOff()
+        rolloff_algo = ess.RollOff(sampleRate=float(sr))
         rolloff_frames = []
         for frame in ess.FrameGenerator(y_essentia, frameSize=adjusted_frame_size, hopSize=adjusted_hop_size):
             windowed_frame = windowing(frame)
@@ -680,8 +697,15 @@ def analyze_file(filepath, bpm_override=None, onset_density='MED', onset_mode='s
         # For this specific beta version, try the spectral peaks approach
         windowing = ess.Windowing(type='hann')
         spectrum = ess.Spectrum()
-        spectral_peaks = ess.SpectralPeaks(orderBy="magnitude", magnitudeThreshold=0.00001, minFrequency=20, maxFrequency=3500, maxPeaks=60)
-        hpcp_algo = ess.HPCP()
+        spectral_peaks = ess.SpectralPeaks(
+            orderBy="magnitude",
+            magnitudeThreshold=0.00001,
+            minFrequency=20,
+            maxFrequency=min(3500.0, float(sr) / 2.0),
+            maxPeaks=60,
+            sampleRate=float(sr),
+        )
+        hpcp_algo = ess.HPCP(sampleRate=float(sr))
         
         frame_size = 2048
         hop_size = 1024
@@ -728,7 +752,7 @@ def analyze_file(filepath, bpm_override=None, onset_density='MED', onset_mode='s
             y_stereo = y.T if y.shape[0] == 2 else y
 
         y_stereo = np.ascontiguousarray(y_stereo, dtype=np.float32)
-        loudness_ebur_algo = ess.LoudnessEBUR128()
+        loudness_ebur_algo = ess.LoudnessEBUR128(sampleRate=float(sr))
         # Outputs: momentaryLoudness, shortTermLoudness, integratedLoudness, loudnessRange
         _, _, integrated_loudness, _ = loudness_ebur_algo(y_stereo)
         integrated_loudness = float(integrated_loudness)
@@ -835,24 +859,20 @@ def analyze_file_quick(filepath):
     # Checking if the audio is mono, stereo or multi-channel
     if y.ndim == 1:
         print("\tThis is a mono signal.")
-    elif y.ndim == 2 and y.shape[0] == 2:
-        print("\tThis is a stereo signal.")
-        # Convert stereo to mono for further analysis
+    elif y.ndim > 1:
+        print(f"\tThis is a {y.shape[0]}-channel signal; downmixing to mono.")
         y = librosa.to_mono(y)
-    else:
-        print("\tThis is a multi-channel file, and we're not equipped to handle it.")
-        return None
 
     if duration < 0.1:
         print("\tFile is too short for analysis. Using default values.")
         return {
-            'file': filepath, 'modified_date': modified_date, 'duration': 0.0,
+            'file': filepath, 'modified_date': modified_date, 'duration': round(float(duration), sig_digits),
             'sample_rate': sr, 'rms': []
         }
 
     # Adjust frame sizes for short files
     frame_size = 2048
-    adjusted_frame_size = min(frame_size, int(sr * duration / 10))
+    adjusted_frame_size = max(64, min(frame_size, int(sr * duration / 10)))
     adjusted_frame_size = 2**int(np.log2(adjusted_frame_size))
     adjusted_hop_size = int(adjusted_frame_size / 2)
 
@@ -886,13 +906,15 @@ def get_loudness(y, sr):
 def get_pitch_salience_weighted_rms(y, sr, window_size=512, hop_size=256):
   """Calculates the pitch salience weighted RMS on a frame-by-frame basis using a Hamming window."""
   window = ess.Windowing(type='hamming', size=window_size)
-  pitch_salience = PitchSalience()
+  spectrum = ess.Spectrum()
+  pitch_salience = PitchSalience(sampleRate=float(sr))
   pitch_salience_weighted_rms = []
   print('\tlen(y)', len(y), hop_size, window_size)
   for i in range(0, len(y) - window_size, hop_size):
     frame = y[i:i + window_size]
     frame = window(frame)
-    pitch_salience_data = pitch_salience(frame)
+    spec = spectrum(frame)
+    pitch_salience_data = pitch_salience(spec)
     rms_val = np.sqrt(np.mean(frame**2))
     pitch_salience_weighted_rms.append(pitch_salience_data * rms_val)
   mean_pitch_salience_weighted_rms = np.mean(pitch_salience_weighted_rms) if pitch_salience_weighted_rms else 0
@@ -1038,16 +1060,26 @@ def process_audio_file(filepath, yaml_filepath, n=None, bpm_override=None, quick
         # that break librosa mid-computation). Skip them with a warning rather
         # than aborting the whole batch.
         print_colorfully(f"\tWarning: skipping {filepath}: {type(e).__name__}: {e}", color='yellow')
-        return
+        return False
 
     if result is not None:
+        tmp_path = f"{yaml_filepath}.tmp.{os.getpid()}"
         try:
-            with open(yaml_filepath, 'w') as outfile:
+            with open(tmp_path, 'w') as outfile:
                 yaml.dump(result, outfile, Dumper=YAML_DUMPER)
+            os.replace(tmp_path, yaml_filepath)
+            return True
         except Exception as e:
             print_colorfully(f"\tError saving YAML for {filepath}: {e}", color='red')
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            return False
     else:
         print_colorfully(f"Failed to analyze {filepath}", color='red')
+        return False
 
 
 def main():

@@ -87,17 +87,33 @@ struct SpectrogramSettings: Equatable, Codable, Sendable {
     /// When true, keep chosen hop even for files longer than 90 s.
     var highQuality: Bool = false
 
-    /// Stable fingerprint for `.stf` / memory cache invalidation.
+    /// Stable deterministic 64-bit FNV-1a fingerprint for `.stf` / memory cache invalidation.
     var fingerprint: UInt64 {
-        var hasher = Hasher()
-        hasher.combine(fftSize.rawValue)
-        hasher.combine(window.rawValue)
-        hasher.combine(melBands.rawValue)
-        hasher.combine(dynamicRangeDB.rawValue)
-        hasher.combine(overlap.rawValue)
-        hasher.combine(amplitudeScale.rawValue)
-        hasher.combine(highQuality)
-        return UInt64(bitPattern: Int64(hasher.finalize()))
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        func mix(_ value: UInt64) {
+            var v = value
+            for _ in 0..<8 {
+                hash ^= v & 0xff
+                hash &*= 1_099_511_628_211
+                v >>= 8
+            }
+        }
+        func mixString(_ value: String) {
+            for byte in value.utf8 {
+                hash ^= UInt64(byte)
+                hash &*= 1_099_511_628_211
+            }
+            hash ^= 0xff
+            hash &*= 1_099_511_628_211
+        }
+        mix(UInt64(bitPattern: Int64(fftSize.rawValue)))
+        mixString(window.rawValue)
+        mix(UInt64(bitPattern: Int64(melBands.rawValue)))
+        mix(UInt64(bitPattern: Int64(dynamicRangeDB.rawValue)))
+        mix(UInt64(bitPattern: Int64(overlap.rawValue)))
+        mixString(amplitudeScale.rawValue)
+        mix(highQuality ? 1 : 0)
+        return hash
     }
 
     static var `default`: SpectrogramSettings { SpectrogramSettings() }

@@ -1,10 +1,13 @@
 #include "ButterLite.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -48,7 +51,7 @@ float medianOf(std::vector<float> v) {
 }
 
 double clampBpm(double bpm) {
-    if (bpm <= 0) return 0;
+    if (!std::isfinite(bpm) || bpm <= 0) return 0;
     while (bpm < 70.0) bpm *= 2.0;
     while (bpm > 180.0) bpm *= 0.5;
     return std::min(std::max(bpm, 60.0), 200.0);
@@ -58,6 +61,7 @@ template <typename T>
 T *copyOut(const std::vector<T> &v) {
     if (v.empty()) return nullptr;
     T *p = (T *)std::malloc(v.size() * sizeof(T));
+    if (!p) return nullptr;
     std::memcpy(p, v.data(), v.size() * sizeof(T));
     return p;
 }
@@ -68,7 +72,7 @@ extern "C" int bl_analyze(const float *pcm, long frames, int channels, double sr
                           int density, BLAnalysis *out) {
     if (!out) return 1;
     std::memset(out, 0, sizeof(*out));
-    if (!pcm || frames <= 0 || channels < 1 || sr < 1000.0) return 1;
+    if (!pcm || frames <= 0 || channels < 1 || !std::isfinite(sr) || sr < 1000.0 || sr > 1e7) return 1;
     const int dens = std::min(std::max(density, 0), kNumDens - 1);
 
     // Density → threshold / refractory / prominence / weak-prune.
@@ -95,7 +99,11 @@ extern "C" int bl_analyze(const float *pcm, long frames, int channels, double sr
     auto sample = [&](long i) -> float {
         if (i < 0 || i >= frames) return 0.f;
         float s = 0.f;
-        for (int c = 0; c < channels; ++c) s += pcm[i * channels + c];
+        for (int c = 0; c < channels; ++c) {
+            float v = pcm[i * channels + c];
+            if (!std::isfinite(v) || std::fabs(v) > 1000.f) v = 0.f;
+            s += v;
+        }
         return s / (float)channels;
     };
 
@@ -116,14 +124,13 @@ extern "C" int bl_analyze(const float *pcm, long frames, int channels, double sr
         fftRadix2(re.data(), im.data(), kFft);
 
         float magSum = 0.f, magLog = 0.f, wCent = 0.f, wSum = 0.f, fluxAcc = 0.f;
-        int nz = 0;
         const float nyq = (float)(sr * 0.5);
         // HF-weighted flux: ignore the lowest bins so sustained oscillators don't fire.
         const int bLo = std::max(1, (int)std::lround(400.0 * (double)kFft / sr));
         for (int b = 1; b < kBins; ++b) {
             float mag = std::sqrt(re[b] * re[b] + im[b] * im[b]);
             magSum += mag;
-            if (mag > 1e-12f) { magLog += std::log(mag); ++nz; }
+            magLog += std::log(std::max(mag, 1e-12f));
             float freq = (float)b * (float)sr / (float)kFft;
             wCent += mag * freq;
             wSum += mag;
@@ -150,7 +157,7 @@ extern "C" int bl_analyze(const float *pcm, long frames, int channels, double sr
         centV[f] = wSum > 1e-9f ? std::min(std::max(wCent / wSum / nyq, 0.f), 1.f) : 0.f;
         rollV[f] = std::min(std::max(rollHz / nyq, 0.f), 1.f);
         const float arith = magSum / (float)std::max(1, kBins - 1);
-        const float geo = nz > 0 ? std::exp(magLog / (float)nz) : 0.f;
+        const float geo = std::exp(magLog / (float)std::max(1, kBins - 1));
         flatV[f] = arith > 1e-12f ? std::min(std::max(geo / arith, 0.f), 1.f) : 0.f;
         contV[f] = rms;
         envFlux[f] = std::max(0.f, rms - prevRms);
@@ -175,7 +182,7 @@ extern "C" int bl_analyze(const float *pcm, long frames, int channels, double sr
     for (size_t i = 0; i < flux.size(); ++i) flux[i] = 0.55f * flux[i] + 0.45f * envFlux[i];
 
     std::vector<float> fluxPos;
-    for (float v : flux) if (v > 0.f) fluxPos.push_back(v);
+    for (float v : flux) if (std::isfinite(v) && v > 0.f) fluxPos.push_back(v);
     const float med = medianOf(fluxPos);
     std::vector<float> absDev;
     for (float v : fluxPos) absDev.push_back(std::fabs(v - med));
@@ -245,8 +252,8 @@ extern "C" int bl_analyze(const float *pcm, long frames, int channels, double sr
             while (b < 60.0) b *= 2.0;
             while (b > 180.0) b *= 0.5;
             hist[bpmToBin(b)] += 1.f;
-            hist[bpmToBin(b * 0.5)] += 0.25f;
-            hist[bpmToBin(b * 2.0)] += 0.25f;
+            if (b * 0.5 >= 60.0) hist[bpmToBin(b * 0.5)] += 0.25f;
+            if (b * 2.0 <= 180.0) hist[bpmToBin(b * 2.0)] += 0.25f;
         }
         int best = 0;
         for (int b = 1; b < nBin; ++b) if (hist[b] > hist[best]) best = b;
@@ -269,12 +276,22 @@ extern "C" int bl_analyze(const float *pcm, long frames, int channels, double sr
     out->hue = copyOut(hV);
     out->saturation = copyOut(sV);
     out->lightness = copyOut(lV);
+    if ((!onsets.empty() && (!out->onsets || !out->onset_loudness)) ||
+        (nFrames > 0 && (!out->rms || !out->centroids || !out->flatness || !out->rolloff ||
+                         !out->contrast || !out->zcr || !out->hue || !out->saturation ||
+                         !out->lightness))) {
+        bl_free(out);
+        return 1;
+    }
     return 0;
 }
 
 extern "C" int bl_write_yaml(const char *path, const BLAnalysis *a, double sr, int density) {
     if (!path || !a) return 1;
-    FILE *f = std::fopen(path, "w");
+    static std::atomic<unsigned long long> tmpSeq{0};
+    const std::string tmpPath = std::string(path) + ".tmp." + std::to_string((long)getpid()) + "." +
+                                std::to_string(tmpSeq.fetch_add(1));
+    FILE *f = std::fopen(tmpPath.c_str(), "w");
     if (!f) return 1;
     const int dens = std::min(std::max(density, 0), kNumDens - 1);
     const int srInt = (int)std::lround(sr);
@@ -320,8 +337,17 @@ extern "C" int bl_write_yaml(const char *path, const BLAnalysis *a, double sr, i
         writeHSL("timbre_smooth");
         writeHSL("chroma_smooth");
     }
-    const bool ok = std::fclose(f) == 0;
-    return ok ? 0 : 1;
+    const bool writeOk = std::ferror(f) == 0;
+    const bool closeOk = std::fclose(f) == 0;
+    if (!(writeOk && closeOk)) {
+        std::remove(tmpPath.c_str());
+        return 1;
+    }
+    if (std::rename(tmpPath.c_str(), path) != 0) {
+        std::remove(tmpPath.c_str());
+        return 1;
+    }
+    return 0;
 }
 
 extern "C" void bl_free(BLAnalysis *a) {

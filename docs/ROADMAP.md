@@ -2,7 +2,7 @@
 
 Living backlog of planned work. Phases 1–6 are complete; see [`LUP-ADAPTATION-PLAN.md`](LUP-ADAPTATION-PLAN.md) for shipped history.
 
-Last updated: 2026-12-03 (#13 Spec settings + #15 Stereo/live OVER/BANDS/FEAT shipped; #19 hybrid deferred)
+Last updated: 2026-12-06 (Code review hardening pass + ButterClassifierTests suite; #13/#15 shipped, #19 hybrid deferred)
 
 ---
 

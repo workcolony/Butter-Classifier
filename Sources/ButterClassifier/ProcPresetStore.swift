@@ -45,29 +45,27 @@ final class ProcPresetStore: ObservableObject {
         scheduleSave()
     }
 
-    /// Bundled presets win on id/name conflicts; duplicate ids are reassigned.
+    /// User-saved presets (including edits to bundled presets) take precedence; missing bundled presets are appended.
     private static func mergePresets(loaded: [ProcPreset], bundled: [ProcPreset]) -> [ProcPreset] {
+        guard !loaded.isEmpty else {
+            return dedupeIDs(bundled)
+        }
         guard !bundled.isEmpty else {
             return dedupeIDs(loaded)
         }
 
-        var bundledByID = Dictionary(uniqueKeysWithValues: bundled.map { ($0.id, $0) })
-        var bundledNames = Set(bundled.map(\.name))
-        var usedIDs = Set(bundled.map(\.id))
-        var merged = bundled
+        var merged = dedupeIDs(loaded)
+        var usedIDs = Set(merged.map(\.id))
+        var usedNames = Set(merged.map(\.name))
 
-        for var preset in loaded {
-            if bundledByID[preset.id] != nil { continue }
-            if bundledNames.contains(preset.name) { continue }
-
-            if usedIDs.contains(preset.id) {
-                preset.id = UUID()
-            }
+        for preset in bundled {
+            if usedIDs.contains(preset.id) || usedNames.contains(preset.name) { continue }
             usedIDs.insert(preset.id)
+            usedNames.insert(preset.name)
             merged.append(preset)
         }
 
-        return dedupeIDs(merged)
+        return merged
     }
 
     private static func dedupeIDs(_ presets: [ProcPreset]) -> [ProcPreset] {
@@ -93,7 +91,9 @@ final class ProcPresetStore: ObservableObject {
     }
 
     func addPreset(cloning index: Int? = nil) {
-        let base = index.map { presets[$0] } ?? selected ?? ProcPreset(name: "Chain", steps: [])
+        let base = index.flatMap { presets.indices.contains($0) ? presets[$0] : nil }
+            ?? selected
+            ?? ProcPreset(name: "Chain", steps: [])
         var copy = base
         copy.id = UUID()
         copy.name = uniqueName("\(base.name) copy")
@@ -104,20 +104,20 @@ final class ProcPresetStore: ObservableObject {
 
     func updateSelectedScript(_ text: String) throws {
         let steps = try ProcScriptParser.parse(text)
-        guard !presets.isEmpty else { return }
+        guard presets.indices.contains(selectedIndex) else { return }
         presets[selectedIndex].steps = steps
         scheduleSave()
     }
 
     func renameSelected(to name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty, !presets.isEmpty else { return }
+        guard !trimmed.isEmpty, presets.indices.contains(selectedIndex) else { return }
         presets[selectedIndex].name = uniqueName(trimmed, excluding: selectedIndex)
         scheduleSave()
     }
 
     func deleteSelected() {
-        guard presets.count > 1 else { return }
+        guard presets.count > 1, presets.indices.contains(selectedIndex) else { return }
         presets.remove(at: selectedIndex)
         selectedIndex = min(selectedIndex, presets.count - 1)
         scheduleSave()
@@ -147,7 +147,8 @@ final class ProcPresetStore: ObservableObject {
     }
 
     private static func loadBundledDefault() -> [ProcPreset]? {
-        guard let url = Bundle.main.url(forResource: "default-proc-presets", withExtension: "json"),
+        guard let url = Bundle.main.url(forResource: "default-proc-presets", withExtension: "json")
+            ?? Bundle.module.url(forResource: "default-proc-presets", withExtension: "json"),
               let data = try? Data(contentsOf: url),
               let presets = try? JSONDecoder().decode([ProcPreset].self, from: data) else {
             return nil

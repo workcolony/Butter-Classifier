@@ -18,87 +18,83 @@ enum SpectralUpsampler {
         guard sourceFrames > 1 else { return raw }
 
         let target = displayFrames
-        if sourceFrames >= target {
-            return truncate(raw, to: target)
-        }
 
         return CachedSpectralData(
             duration: duration ?? raw.duration,
-            rms: upsample1D(raw.rms, sourceFrames: sourceFrames, to: target),
-            spectralCentroids: upsample1D(raw.spectralCentroids, sourceFrames: sourceFrames, to: target),
-            spectralRolloff: upsample1D(raw.spectralRolloff, sourceFrames: sourceFrames, to: target),
-            spectralFlatness: upsample1D(raw.spectralFlatness, sourceFrames: sourceFrames, to: target),
-            spectralContrast: upsample1D(raw.spectralContrast, sourceFrames: sourceFrames, to: target),
-            zeroCrossingRate: upsample1D(raw.zeroCrossingRate, sourceFrames: sourceFrames, to: target),
-            chroma: upsampleChroma(raw.chroma, sourceFrames: sourceFrames, to: target),
-            chromaSmooth: upsampleSmooth(raw.chromaSmooth, sourceFrames: sourceFrames, to: target),
-            timbreSmooth: upsampleSmooth(raw.timbreSmooth, sourceFrames: sourceFrames, to: target)
+            rms: resample1D(raw.rms, to: target),
+            spectralCentroids: resample1D(raw.spectralCentroids, to: target),
+            spectralRolloff: resample1D(raw.spectralRolloff, to: target),
+            spectralFlatness: resample1D(raw.spectralFlatness, to: target),
+            spectralContrast: resample1D(raw.spectralContrast, to: target),
+            zeroCrossingRate: resample1D(raw.zeroCrossingRate, to: target),
+            chroma: resampleChroma(raw.chroma, to: target),
+            chromaSmooth: resampleSmooth(raw.chromaSmooth, to: target),
+            timbreSmooth: resampleSmooth(raw.timbreSmooth, to: target)
         )
     }
 
-    private static func truncate(_ raw: CachedSpectralData, to count: Int) -> CachedSpectralData {
-        CachedSpectralData(
-            duration: raw.duration,
-            rms: Array(raw.rms.prefix(count)),
-            spectralCentroids: Array(raw.spectralCentroids.prefix(count)),
-            spectralRolloff: Array(raw.spectralRolloff.prefix(count)),
-            spectralFlatness: Array(raw.spectralFlatness.prefix(count)),
-            spectralContrast: Array(raw.spectralContrast.prefix(count)),
-            zeroCrossingRate: Array(raw.zeroCrossingRate.prefix(count)),
-            chroma: Array(raw.chroma.prefix(count)),
-            chromaSmooth: Array(raw.chromaSmooth.prefix(count)),
-            timbreSmooth: Array(raw.timbreSmooth.prefix(count))
-        )
-    }
-
-    private static func upsample1D(_ values: [Double], sourceFrames: Int, to count: Int) -> [Double] {
+    private static func resample1D(_ values: [Double], to count: Int) -> [Double] {
         guard !values.isEmpty else { return Array(repeating: 0, count: count) }
         if values.count == 1 { return Array(repeating: values[0], count: count) }
-        return (0..<count).map { sample(values, sourceFrames: sourceFrames, index: $0, target: count) }
+        return (0..<count).map { sample(values, index: $0, target: count) }
     }
 
-    private static func upsampleChroma(_ chroma: [[Double]], sourceFrames: Int, to count: Int) -> [[Double]] {
-        guard !chroma.isEmpty else { return [] }
-        let rows = 12
+    private static func resampleChroma(_ chroma: [[Double]], to count: Int) -> [[Double]] {
+        let n = chroma.count
+        guard n > 0 else { return [] }
+        let pitchClasses = 12
+        if n == 1 {
+            let row = (0..<pitchClasses).map { p in p < chroma[0].count ? chroma[0][p] : 0 }
+            return Array(repeating: row, count: count)
+        }
         return (0..<count).map { frame in
-            (0..<rows).map { pitch in
-                let source = chroma.map { row in
-                    pitch < row.count ? row[pitch] : 0
-                }
-                return sample(source, sourceFrames: sourceFrames, index: frame, target: count)
+            let pos = Double(frame) / Double(max(1, count - 1)) * Double(n - 1)
+            let i0 = min(max(0, Int(pos)), n - 2)
+            let i1 = i0 + 1
+            let frac = pos - Double(i0)
+            let row0 = chroma[i0]
+            let row1 = chroma[i1]
+            return (0..<pitchClasses).map { pitch in
+                let a = pitch < row0.count ? row0[pitch] : 0
+                let b = pitch < row1.count ? row1[pitch] : 0
+                return a * (1 - frac) + b * frac
             }
         }
     }
 
-    private static func upsampleSmooth(
+    private static func resampleSmooth(
         _ frames: [(hue: Double, saturation: Double, lightness: Double)],
-        sourceFrames: Int,
         to count: Int
     ) -> [(hue: Double, saturation: Double, lightness: Double)] {
-        guard !frames.isEmpty else { return [] }
-        if frames.count == 1 {
+        let n = frames.count
+        guard n > 0 else { return [] }
+        if n == 1 {
             return Array(repeating: frames[0], count: count)
         }
         return (0..<count).map { i in
-            let pos = Double(i) / Double(max(1, count - 1)) * Double(sourceFrames - 1)
-            let idx = min(Int(pos), sourceFrames - 2)
+            let pos = Double(i) / Double(max(1, count - 1)) * Double(n - 1)
+            let idx = min(max(0, Int(pos)), n - 2)
             let frac = pos - Double(idx)
             let a = frames[idx]
-            let b = frames[min(idx + 1, frames.count - 1)]
+            let b = frames[idx + 1]
+            var delta = (b.hue - a.hue).truncatingRemainder(dividingBy: 360)
+            if delta > 180 { delta -= 360 }
+            if delta < -180 { delta += 360 }
+            var hue = (a.hue + delta * frac).truncatingRemainder(dividingBy: 360)
+            if hue < 0 { hue += 360 }
             return (
-                hue: a.hue * (1 - frac) + b.hue * frac,
+                hue: hue,
                 saturation: a.saturation * (1 - frac) + b.saturation * frac,
                 lightness: a.lightness * (1 - frac) + b.lightness * frac
             )
         }
     }
 
-    private static func sample(_ values: [Double], sourceFrames: Int, index: Int, target: Int) -> Double {
-        let pos = Double(index) / Double(max(1, target - 1)) * Double(max(1, sourceFrames - 1))
-        let idx = min(Int(pos), values.count - 2)
+    private static func sample(_ values: [Double], index: Int, target: Int) -> Double {
+        let n = values.count
+        let pos = Double(index) / Double(max(1, target - 1)) * Double(max(1, n - 1))
+        let idx = min(max(0, Int(pos)), n - 2)
         let frac = pos - Double(idx)
-        let a = values[idx]
-        let b = values[min(idx + 1, values.count - 1)]
-        return a * (1 - frac) + b * frac
+        return values[idx] * (1 - frac) + values[idx + 1] * frac
     }
 }

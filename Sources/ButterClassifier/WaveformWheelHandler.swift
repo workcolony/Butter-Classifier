@@ -115,7 +115,10 @@ final class WaveformWheelCaptureView: NSView {
     }
 
     private func containsMouse(event: NSEvent) -> Bool {
-        guard window != nil else { return false }
+        guard let window,
+              event.window === window,
+              window.attachedSheet == nil,
+              !isHiddenOrHasHiddenAncestor else { return false }
         let point = convert(event.locationInWindow, from: nil)
         return bounds.contains(point)
     }

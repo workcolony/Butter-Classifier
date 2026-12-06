@@ -73,7 +73,7 @@ struct TagZonesEditorView: View {
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                 .foregroundStyle(.secondary)
             GeometryReader { geo in
-                let trackH = geo.size.height - 24
+                let trackH = max(1, geo.size.height - 24)
                 ZStack(alignment: .bottomLeading) {
                     RoundedRectangle(cornerRadius: 8)
                         .fill(Color(nsColor: .controlBackgroundColor))
@@ -85,18 +85,24 @@ struct TagZonesEditorView: View {
                         zoneBand(zone, trackHeight: trackH, width: geo.size.width - 8)
                             .onTapGesture { selectedZoneID = zone.id }
                     }
-                    // Scrub line
-                    Rectangle()
-                        .fill(Color.accentColor)
-                        .frame(width: geo.size.width - 8, height: 2)
-                        .offset(y: -scrubY * trackH)
-                        .gesture(
-                            DragGesture(minimumDistance: 0)
-                                .onChanged { v in
-                                    scrubY = min(1, max(0, 1 - v.location.y / trackH))
-                                }
-                        )
+                    // Scrub line with expanded hit target
+                    ZStack {
+                        Color.clear
+                            .frame(width: geo.size.width - 8, height: 14)
+                        Rectangle()
+                            .fill(Color.accentColor)
+                            .frame(width: geo.size.width - 8, height: 2)
+                    }
+                    .contentShape(Rectangle())
+                    .offset(y: -scrubY * trackH + 6)
+                    .gesture(
+                        DragGesture(minimumDistance: 0, coordinateSpace: .named("depthTrack"))
+                            .onChanged { v in
+                                scrubY = min(1, max(0, (geo.size.height - v.location.y) / trackH))
+                            }
+                    )
                 }
+                .coordinateSpace(name: "depthTrack")
                 .overlay(alignment: .topLeading) {
                     Text("1.0 TOP")
                         .font(.system(size: 9, design: .monospaced))

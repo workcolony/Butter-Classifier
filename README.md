@@ -51,12 +51,13 @@ Requirements (build machine only): Xcode, network access for the first build.
 ./scripts/make_app.sh
 ```
 
-During development you can run the app directly with `swift run` from the repo root; it finds `Runtime/` and `python/analyzer/` relative to the repo automatically (or set `BUTTER_ANALYZER_DIR`).
+During development you can run the app directly with `swift run` from the repo root (it finds `Runtime/` and `python/analyzer/` relative to the repo automatically, or set `BUTTER_ANALYZER_DIR`), and run the Swift/C++ unit tests with `swift test`.
 
 ## Layout
 
 - `A.Milburn Original Script/audio_analyzer.py` — the original, untouched analysis engine
-- `python/analyzer/audio_analyzer.py` — the bundled copy (one-line fix: essentia's `BeatsLoudness` in the current PyPI wheel rejects `np.float32` lists, so onsets are cast to plain floats)
+- `python/analyzer/audio_analyzer.py` — the bundled copy (Essentia `BeatsLoudness` float casting, sample-rate/MFCC/PitchSalience fixes, edge-case guards, and atomic YAML writes)
 - `python/build_runtime.sh` — assembles the relocatable CPython 3.12 runtime + dependencies in `Runtime/` and rewrites any Homebrew dylib references so nothing external is needed
 - `Sources/ButterClassifier/` — SwiftUI app (library index via SwiftData, analyzer runner, waveform player, editors)
+- `Tests/ButterClassifierTests/` — XCTest unit tests for sidecars, DSP, upsampling, caching, and ButterLite
 - `scripts/make_app.sh` — release build + .app assembly + ad-hoc signing

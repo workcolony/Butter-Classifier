@@ -17,7 +17,7 @@ mkdir -p "$DOWNLOADS_DIR"
 
 if [ ! -f "$DOWNLOADS_DIR/$PBS_ASSET" ]; then
     echo "==> Downloading python-build-standalone ${PBS_TAG}..."
-    curl -L -o "$DOWNLOADS_DIR/$PBS_ASSET" "$PBS_URL"
+    curl -fsSL -o "$DOWNLOADS_DIR/$PBS_ASSET" "$PBS_URL"
 fi
 
 if [ ! -x "$RUNTIME_DIR/python/bin/python3" ]; then
@@ -43,29 +43,38 @@ echo "==> Fixing external dylib references..."
 FIXUP_LIB_DIR="$RUNTIME_DIR/python/lib/butter-fixup"
 mkdir -p "$FIXUP_LIB_DIR"
 
-find "$SITE_PACKAGES" -name '*.dylib' -o -name '*.so' | while read -r lib; do
-    otool -L "$lib" 2>/dev/null | awk 'NR>1 {print $1}' | grep -E '^(/opt/homebrew|/usr/local)' | while read -r dep; do
-        depname="$(basename "$dep")"
-        if [ ! -f "$FIXUP_LIB_DIR/$depname" ]; then
-            if [ -f "$dep" ]; then
-                echo "    bundling $dep"
-                cp "$dep" "$FIXUP_LIB_DIR/$depname"
-                # Give the copied lib a self-contained id and fix its own deps too
-                install_name_tool -id "@loader_path/$depname" "$FIXUP_LIB_DIR/$depname" 2>/dev/null || true
-                codesign -f -s - "$FIXUP_LIB_DIR/$depname" 2>/dev/null || true
-            else
-                echo "    WARNING: $lib references missing $dep"
-                continue
+for _pass in 1 2 3 4 5; do
+    changed=0
+    while IFS= read -r -d '' lib; do
+        deps="$(otool -L "$lib" 2>/dev/null | awk 'NR>1 {print $1}' | grep -E '^(/opt/homebrew|/usr/local)' || true)"
+        [ -z "$deps" ] && continue
+        while IFS= read -r dep; do
+            [ -z "$dep" ] && continue
+            depname="$(basename "$dep")"
+            if [ ! -f "$FIXUP_LIB_DIR/$depname" ]; then
+                if [ -f "$dep" ]; then
+                    echo "    bundling $dep"
+                    cp "$dep" "$FIXUP_LIB_DIR/$depname"
+                    chmod u+w "$FIXUP_LIB_DIR/$depname"
+                    install_name_tool -id "@loader_path/$depname" "$FIXUP_LIB_DIR/$depname"
+                    codesign -f -s - "$FIXUP_LIB_DIR/$depname" 2>/dev/null || true
+                else
+                    echo "    WARNING: $lib references missing $dep"
+                    continue
+                fi
             fi
-        fi
-        rel="$("$PY" -c "import os; print(os.path.relpath('$FIXUP_LIB_DIR', os.path.dirname('$lib')))")"
-        install_name_tool -change "$dep" "@loader_path/$rel/$depname" "$lib"
-        codesign -f -s - "$lib" 2>/dev/null || true
-    done
+            rel="$("$PY" -c 'import os, sys; print(os.path.relpath(sys.argv[1], os.path.dirname(sys.argv[2])))' "$FIXUP_LIB_DIR" "$lib")"
+            chmod u+w "$lib"
+            install_name_tool -change "$dep" "@loader_path/$rel/$depname" "$lib"
+            codesign -f -s - "$lib" 2>/dev/null || true
+            changed=1
+        done <<< "$deps"
+    done < <(find "$SITE_PACKAGES" "$FIXUP_LIB_DIR" \( -name '*.dylib' -o -name '*.so' \) -print0)
+    [ "$changed" -eq 0 ] && break
 done
 
 echo "==> Checking for remaining external references..."
-LEFTOVER=$(find "$SITE_PACKAGES" \( -name '*.dylib' -o -name '*.so' \) -exec otool -L {} + 2>/dev/null | grep -E '^\s+(/opt/homebrew|/usr/local)' | sort -u || true)
+LEFTOVER=$(find "$SITE_PACKAGES" "$FIXUP_LIB_DIR" \( -name '*.dylib' -o -name '*.so' \) -exec otool -L {} + 2>/dev/null | grep -E '^\s+(/opt/homebrew|/usr/local)' | sort -u || true)
 if [ -n "$LEFTOVER" ]; then
     echo "WARNING: external references remain:"
     echo "$LEFTOVER"

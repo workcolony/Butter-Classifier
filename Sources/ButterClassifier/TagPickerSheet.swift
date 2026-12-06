@@ -183,6 +183,13 @@ struct SampleTagsEditor: View {
         Array(Set(tagTargets.flatMap(\.tags))).sorted()
     }
 
+    private var intersectionTags: Set<String> {
+        guard let first = tagTargets.first else { return [] }
+        return tagTargets.dropFirst().reduce(Set(first.tags)) { acc, target in
+            acc.intersection(target.tags)
+        }
+    }
+
     private var displayedTags: [String] {
         bulkTagging ? unionTags : sample.tags
     }
@@ -225,7 +232,7 @@ struct SampleTagsEditor: View {
                 Button(bulkTagging ? "Add All" : "Add") { addTagsFromField() }
                     .controlSize(.small)
                 Button {
-                    pickerDraftTags = Set(displayedTags)
+                    pickerDraftTags = bulkTagging ? intersectionTags : Set(displayedTags)
                     showTagPicker = true
                 } label: {
                     Label("Pick", systemImage: "tag")
@@ -321,7 +328,7 @@ struct SampleTagsEditor: View {
 
     private func commitPickerDraft() {
         if bulkTagging {
-            let toAdd = pickerDraftTags.subtracting(unionTags)
+            let toAdd = pickerDraftTags.subtracting(intersectionTags)
             guard !toAdd.isEmpty else { return }
             persistBulkAdd(Array(toAdd))
             return
@@ -342,7 +349,14 @@ struct SampleTagsEditor: View {
         if bulkTagging {
             persistBulkAdd(parsed)
         } else {
-            let toAdd = parsed.filter { !sample.tags.contains($0) }
+            var existingLower = Set(sample.tags.map { $0.lowercased() })
+            var toAdd: [String] = []
+            for tag in parsed {
+                let lower = tag.lowercased()
+                if existingLower.insert(lower).inserted {
+                    toAdd.append(tag)
+                }
+            }
             guard !toAdd.isEmpty else { return }
             persistTags(sample.tags + toAdd, refreshCatalog: true)
         }
@@ -430,8 +444,11 @@ struct SampleTagsEditor: View {
     }
 
     private func refreshSuggestions() {
+        let path = sample.path
+        let targets = suggestionTargets
+        let isBulk = bulkTagging
         Task { @MainActor in
-            for target in suggestionTargets {
+            for target in targets {
                 _ = await TagSuggestionEngine.refresh(
                     for: target,
                     preset: tagPreset,
@@ -444,11 +461,12 @@ struct SampleTagsEditor: View {
                 preset: tagPreset,
                 userVocabulary: tagVocabulary.tags
             )
+            guard sample.path == path else { return }
             suggestions = computed
-            if bulkTagging {
+            if isBulk {
                 statusMessage = computed.isEmpty
                     ? "No tag suggestions for focused file"
-                    : "Refreshed \(suggestionTargets.count) files · \(computed.count) suggestion(s) shown"
+                    : "Refreshed \(targets.count) files · \(computed.count) suggestion(s) shown"
             } else {
                 statusMessage = computed.isEmpty
                     ? "No new tag suggestions"

@@ -106,6 +106,7 @@ enum LibraryFeatures {
         ensureIndexedSync(sample)
     }
 
+    @MainActor
     static func ensureIndexedAsync(_ samples: [SampleFile]) async {
         var processed = 0
         for sample in samples {
@@ -116,14 +117,12 @@ enum LibraryFeatures {
                     AnalysisResult.load(from: yamlURL, mode: .index)
                 }.value
                 if let result = loaded {
-                    await MainActor.run {
-                        apply(to: sample, from: result)
-                    }
-                }
-            } else {
-                await MainActor.run {
+                    apply(to: sample, from: result)
+                } else {
                     applyDefaults(to: sample)
                 }
+            } else {
+                applyDefaults(to: sample)
             }
             processed += 1
             if processed.isMultiple(of: 10) {

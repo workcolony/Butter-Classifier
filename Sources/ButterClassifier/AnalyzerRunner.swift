@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// Runs analysis through a pool of persistent Python workers. Each worker
@@ -17,6 +18,8 @@ final class AnalyzerRunner: ObservableObject {
         var previewID: UUID? = nil
         /// Optional log line after a successful write (e.g. sidecar replace note).
         var logNote: String? = nil
+        /// Number of crash/timeout retries attempted so far.
+        var retries: Int = 0
     }
 
     @Published private(set) var isRunning = false
@@ -52,20 +55,91 @@ final class AnalyzerRunner: ObservableObject {
     private var liteBatchFiles = 0
 
     private static let maxConsecutiveStartupDeaths = 3
+    private static let maxTaskRetries = 1
     private static let fileTimeoutSeconds: UInt64 = 180
 
-    private final class Worker {
+    private final class ByteLineReader: @unchecked Sendable {
+        private var buffer = Data()
+
+        func append(_ data: Data) -> [String] {
+            buffer.append(data)
+            var lines: [String] = []
+            while let newlineIndex = buffer.firstIndex(of: 0x0A) {
+                var slice = buffer[..<newlineIndex]
+                if slice.last == 0x0D {
+                    slice = slice.dropLast()
+                }
+                lines.append(String(decoding: slice, as: UTF8.self))
+                buffer.removeSubrange(...newlineIndex)
+            }
+            return lines
+        }
+
+        func drainRemainder() -> String? {
+            guard !buffer.isEmpty else { return nil }
+            let text = String(decoding: buffer, as: UTF8.self)
+            buffer.removeAll()
+            return text
+        }
+    }
+
+    private final class ObserverBox: @unchecked Sendable {
+        var token: NSObjectProtocol?
+    }
+
+    private final class Worker: @unchecked Sendable {
         let id: Int
         let process: Process
         let stdinHandle: FileHandle
+        let stdoutHandle: FileHandle
+        let stderrHandle: FileHandle
+        let writeQueue: DispatchQueue
+        let readQueue: DispatchQueue
+        let lineReader = ByteLineReader()
         var ready = false
         var currentTask: FileTask?
-        var lineBuffer = ""
 
-        init(id: Int, process: Process, stdinHandle: FileHandle) {
+        init(
+            id: Int,
+            process: Process,
+            stdinHandle: FileHandle,
+            stdoutHandle: FileHandle,
+            stderrHandle: FileHandle
+        ) {
             self.id = id
             self.process = process
             self.stdinHandle = stdinHandle
+            self.stdoutHandle = stdoutHandle
+            self.stderrHandle = stderrHandle
+            self.writeQueue = DispatchQueue(label: "butter.worker.\(id).stdin")
+            self.readQueue = DispatchQueue(label: "butter.worker.\(id).stdout")
+        }
+
+        func closeHandles() {
+            stdoutHandle.readabilityHandler = nil
+            stderrHandle.readabilityHandler = nil
+            try? stdinHandle.close()
+        }
+    }
+
+    private let terminationObserverBox = ObserverBox()
+
+    init() {
+        terminationObserverBox.token = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.shutdown()
+            }
+        }
+    }
+
+    deinit {
+        if let token = terminationObserverBox.token {
+            NotificationCenter.default.removeObserver(token)
+            terminationObserverBox.token = nil
         }
     }
 
@@ -170,14 +244,57 @@ final class AnalyzerRunner: ObservableObject {
         liteJobs = 0
         pending.removeAll()
         cancelAllTimeouts()
-        for worker in workers {
-            worker.process.terminationHandler = nil
-            worker.process.terminate()
-        }
+        let dying = workers
         workers.removeAll()
+        terminateWorkers(dying, graceSeconds: 1.5)
         finishBatchIfIdle()
         updateCounts()
         ensureWorkers(count: 1)
+    }
+
+    /// Terminates all persistent workers cleanly when the app is quitting.
+    func shutdown() {
+        for continuation in previewContinuations.values { continuation.resume(returning: nil) }
+        previewContinuations.removeAll()
+        liteGeneration += 1
+        liteJobs = 0
+        pending.removeAll()
+        cancelAllTimeouts()
+        let dying = workers
+        workers.removeAll()
+        for worker in dying {
+            worker.process.terminationHandler = nil
+            worker.closeHandles()
+            if worker.process.isRunning {
+                worker.process.terminate()
+            }
+        }
+        // Give SIGTERM a brief moment during app termination, then SIGKILL stragglers.
+        let deadline = Date().addingTimeInterval(0.3)
+        while Date() < deadline && dying.contains(where: { $0.process.isRunning }) {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        for worker in dying where worker.process.isRunning {
+            kill(worker.process.processIdentifier, SIGKILL)
+        }
+        finishBatchIfIdle()
+        updateCounts()
+    }
+
+    private func terminateWorkers(_ list: [Worker], graceSeconds: TimeInterval) {
+        guard !list.isEmpty else { return }
+        for worker in list {
+            worker.process.terminationHandler = nil
+            worker.closeHandles()
+            if worker.process.isRunning {
+                worker.process.terminate()
+            }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + graceSeconds) {
+            for worker in list where worker.process.isRunning {
+                kill(worker.process.processIdentifier, SIGKILL)
+            }
+        }
     }
 
     // MARK: - In-app lite analysis
@@ -261,8 +378,8 @@ final class AnalyzerRunner: ObservableObject {
             return
         }
 
-        if !workers.contains(where: \.ready) {
-            // Still waiting for the first worker to finish importing.
+        if workers.contains(where: { !$0.ready }) {
+            // Still waiting for a starting worker to finish importing.
             return
         }
 
@@ -316,24 +433,75 @@ final class AnalyzerRunner: ObservableObject {
 
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
         proc.standardInput = stdinPipe
         proc.standardOutput = stdoutPipe
-        proc.standardError = stdoutPipe
+        proc.standardError = stderrPipe
 
-        let worker = Worker(id: id, process: proc, stdinHandle: stdinPipe.fileHandleForWriting)
+        let stdoutHandle = stdoutPipe.fileHandleForReading
+        let stderrHandle = stderrPipe.fileHandleForReading
+        let worker = Worker(
+            id: id,
+            process: proc,
+            stdinHandle: stdinPipe.fileHandleForWriting,
+            stdoutHandle: stdoutHandle,
+            stderrHandle: stderrHandle
+        )
 
-        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        stdoutHandle.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            Task { @MainActor [weak self] in
-                self?.consumeOutput(text, from: worker)
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                worker.readQueue.async { [weak self] in
+                    guard let remainder = worker.lineReader.drainRemainder() else { return }
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            self?.handleLineIfActive(remainder, from: worker)
+                        }
+                    }
+                }
+                return
+            }
+            worker.readQueue.async { [weak self] in
+                let lines = worker.lineReader.append(data)
+                guard !lines.isEmpty else { return }
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        for line in lines {
+                            self?.handleLineIfActive(line, from: worker)
+                        }
+                    }
+                }
+            }
+        }
+
+        stderrHandle.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            let text = String(decoding: data, as: UTF8.self)
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.workers.contains(where: { $0 === worker }) else { return }
+                    for line in text.split(whereSeparator: \.isNewline) {
+                        let s = String(line)
+                        if self.shouldLogAnalyzerLine(s) {
+                            self.appendLog(s + "\n")
+                        }
+                    }
+                }
             }
         }
 
         proc.terminationHandler = { [weak self] _ in
-            Task { @MainActor [weak self] in
-                stdoutPipe.fileHandleForReading.readabilityHandler = nil
-                self?.workerDied(worker)
+            stdoutHandle.readabilityHandler = nil
+            stderrHandle.readabilityHandler = nil
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.workerDied(worker)
+                }
             }
         }
 
@@ -342,37 +510,75 @@ final class AnalyzerRunner: ObservableObject {
             workers.append(worker)
             appendLog("[worker \(id)] starting (loading analyzer libraries — first load can take ~1 min)…\n")
         } catch {
+            worker.closeHandles()
             appendLog("[worker \(id)] failed to launch: \(error.localizedDescription)\n")
+            if handleStartupDeath(of: worker) {
+                updateCounts()
+            }
         }
     }
 
     private func workerDied(_ worker: Worker) {
         cancelTimeout(for: worker.id)
+        worker.closeHandles()
         workers.removeAll { $0 === worker }
 
-        if let task = worker.currentTask {
-            appendLog("[worker \(worker.id)] exited mid-file; requeueing \((task.path as NSString).lastPathComponent)\n")
-            pending.insert(task, at: 0)
+        if var task = worker.currentTask {
             consecutiveStartupDeaths = 0
+            let name = (task.path as NSString).lastPathComponent
+            if task.retries < Self.maxTaskRetries {
+                task.retries += 1
+                appendLog("[worker \(worker.id)] exited mid-file; retrying \(name) (\(task.retries)/\(Self.maxTaskRetries))\n")
+                pending.insert(task, at: 0)
+            } else {
+                appendLog("[worker \(worker.id)] exited repeatedly on \(name); skipping file\n")
+                if let id = task.previewID {
+                    previewContinuations.removeValue(forKey: id)?.resume(returning: nil)
+                } else {
+                    completedInBatch += 1
+                }
+            }
         } else if worker.ready {
             appendLog("[worker \(worker.id)] exited\n")
             consecutiveStartupDeaths = 0
         } else {
-            consecutiveStartupDeaths += 1
-            appendLog("[worker \(worker.id)] exited before becoming ready (\(consecutiveStartupDeaths)/\(Self.maxConsecutiveStartupDeaths))\n")
-            if consecutiveStartupDeaths >= Self.maxConsecutiveStartupDeaths {
-                appendLog("Workers keep failing during startup. Falling back to 1 parallel worker — try Analyze again, or lower Files in Parallel.\n")
-                maxWorkers = 1
-                consecutiveStartupDeaths = 0
-                for extra in workers where !extra.ready {
-                    extra.process.terminationHandler = nil
-                    extra.process.terminate()
-                }
-                workers.removeAll { !$0.ready }
+            if !handleStartupDeath(of: worker) {
+                return
             }
         }
         updateCounts()
         pump()
+    }
+
+    /// Returns `true` if scheduling should continue (`pump()`), or `false` if the batch was aborted.
+    @discardableResult
+    private func handleStartupDeath(of worker: Worker) -> Bool {
+        consecutiveStartupDeaths += 1
+        appendLog("[worker \(worker.id)] exited before becoming ready (\(consecutiveStartupDeaths)/\(Self.maxConsecutiveStartupDeaths))\n")
+        guard consecutiveStartupDeaths >= Self.maxConsecutiveStartupDeaths else { return true }
+
+        let readyWorkersList = workers.filter(\.ready)
+        if readyWorkersList.isEmpty {
+            appendLog("Workers keep failing during startup. Aborting current analysis batch.\n")
+            consecutiveStartupDeaths = 0
+            let nonReady = workers.filter { !$0.ready }
+            workers.removeAll { !$0.ready }
+            terminateWorkers(nonReady, graceSeconds: 1.0)
+            for continuation in previewContinuations.values { continuation.resume(returning: nil) }
+            previewContinuations.removeAll()
+            pending.removeAll()
+            finishBatchIfIdle()
+            updateCounts()
+            return false
+        }
+
+        appendLog("Workers keep failing during startup. Falling back to \(readyWorkersList.count) parallel worker(s).\n")
+        maxWorkers = max(1, readyWorkersList.count)
+        consecutiveStartupDeaths = 0
+        let extra = workers.filter { !$0.ready }
+        workers.removeAll { !$0.ready }
+        terminateWorkers(extra, graceSeconds: 1.0)
+        return true
     }
 
     // MARK: - Scheduling
@@ -399,25 +605,49 @@ final class AnalyzerRunner: ObservableObject {
             appendLog(note + "\n")
         }
         var request: [String: Any] = ["path": task.path, "force": task.force, "quick": task.quick]
-        if let bpm = task.bpmOverride { request["bpm"] = bpm }
+        if let bpm = task.bpmOverride, bpm.isFinite { request["bpm"] = bpm }
         request["density"] = AnalysisSettings.onsetDensity.rawValue
         request["onset_mode"] = AnalysisSettings.onsetMode.rawValue
         if let onsets = task.liteOnsets {
-            request["onsets"] = onsets
+            request["onsets"] = onsets.filter(\.isFinite)
             request["onset_mode"] = "lite"
         }
         if task.previewID != nil { request["onsets_only"] = true }
-        guard let data = try? JSONSerialization.data(withJSONObject: request),
-              var line = String(data: data, encoding: .utf8) else { return }
+        guard JSONSerialization.isValidJSONObject(request),
+              let data = try? JSONSerialization.data(withJSONObject: request),
+              var line = String(data: data, encoding: .utf8) else {
+            appendLog("[worker \(worker.id)] failed to encode task JSON for \((task.path as NSString).lastPathComponent)\n")
+            if let id = task.previewID {
+                previewContinuations.removeValue(forKey: id)?.resume(returning: nil)
+            } else {
+                completedInBatch += 1
+            }
+            updateCounts()
+            pump()
+            return
+        }
         line += "\n"
+        let payload = Data(line.utf8)
         worker.currentTask = task
-        do {
-            try worker.stdinHandle.write(contentsOf: Data(line.utf8))
-            scheduleTimeout(for: worker, task: task)
-        } catch {
-            appendLog("[worker \(worker.id)] failed to send file: \(error.localizedDescription)\n")
-            worker.currentTask = nil
-            pending.insert(task, at: 0)
+        scheduleTimeout(for: worker, task: task)
+        worker.writeQueue.async { [weak self] in
+            do {
+                try worker.stdinHandle.write(contentsOf: payload)
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.workers.contains(where: { $0 === worker }) else { return }
+                        self.cancelTimeout(for: worker.id)
+                        self.appendLog("[worker \(worker.id)] failed to send file: \(error.localizedDescription)\n")
+                        if worker.currentTask?.path == task.path {
+                            worker.currentTask = nil
+                            self.pending.insert(task, at: 0)
+                        }
+                        self.updateCounts()
+                        self.pump()
+                    }
+                }
+            }
         }
     }
 
@@ -455,13 +685,9 @@ final class AnalyzerRunner: ObservableObject {
 
     // MARK: - Worker output
 
-    private func consumeOutput(_ text: String, from worker: Worker) {
-        worker.lineBuffer += text
-        while let newline = worker.lineBuffer.firstIndex(of: "\n") {
-            let line = String(worker.lineBuffer[..<newline])
-            worker.lineBuffer.removeSubrange(...newline)
-            handleLine(line, from: worker)
-        }
+    private func handleLineIfActive(_ line: String, from worker: Worker) {
+        guard workers.contains(where: { $0 === worker }) else { return }
+        handleLine(line, from: worker)
     }
 
     private func handleLine(_ line: String, from worker: Worker) {
@@ -493,7 +719,9 @@ final class AnalyzerRunner: ObservableObject {
             }
             worker.currentTask = nil
             completedInBatch += 1
-            if let path = finishedPath {
+            let ok = (parsed?["ok"] as? Bool) ?? false
+            let skipped = (parsed?["skipped"] as? Bool) ?? false
+            if ok, !skipped, let path = finishedPath {
                 onFileFinished?(path)
             }
             updateCounts()

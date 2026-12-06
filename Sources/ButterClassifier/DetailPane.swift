@@ -53,8 +53,11 @@ struct DetailPane: View {
     @State private var loopRange: ClosedRange<Double>?
     @State private var bpmOverrideText = ""
     @State private var keyOverrideText = ""
+    @State private var committedBpmOverride: Double?
+    @State private var committedKeyOverride: String?
     @State private var lastKnownEditsMtime: Date?
     @State private var persistEditsTask: Task<Void, Never>?
+    @State private var loadEditsTask: Task<Void, Never>?
     @State private var activeSamplePath = ""
     @State private var cachedAnalyzedOnsets: [Double] = []
     @State private var waveformZoom: Double = 1.0
@@ -193,6 +196,8 @@ struct DetailPane: View {
         .task(id: sample.path) {
             persistEditsTask?.cancel()
             persistEditsTask = nil
+            loadEditsTask?.cancel()
+            loadEditsTask = nil
             let leavingPath = activeSamplePath
             if !leavingPath.isEmpty && leavingPath != sample.path {
                 flushPendingEdits(for: leavingPath)
@@ -273,6 +278,10 @@ struct DetailPane: View {
         }
         .onDisappear {
             flushPendingEdits(for: activeSamplePath)
+            loadEditsTask?.cancel()
+            loadEditsTask = nil
+            previewTask?.cancel()
+            previewTask = nil
         }
         .onChange(of: editableOnsets) { _, _ in
             guard !suppressAutoPersistEdits else { return }
@@ -343,8 +352,8 @@ struct DetailPane: View {
         let path: String
         let onsets: [Double]
         let loopRange: ClosedRange<Double>?
-        let bpmText: String
-        let keyText: String
+        let bpmOverride: Double?
+        let keyOverride: String?
         let trackOnsets: Bool
         let analyzedOnsets: [Double]
     }
@@ -354,7 +363,7 @@ struct DetailPane: View {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             let shouldReload = await MainActor.run { () -> Bool in
                 guard activeSamplePath == sample.path else { return false }
-                guard !classifyMode, !isRestoringClassifyHistory else { return false }
+                guard !classifyMode, !isRestoringClassifyHistory, persistEditsTask == nil else { return false }
                 let diskMtime = EditSidecar.modificationDate(forAudioPath: sample.path)
                 return diskMtime != lastKnownEditsMtime
             }
@@ -376,6 +385,8 @@ struct DetailPane: View {
         var loopRange: ClosedRange<Double>?
         var bpmText: String
         var keyText: String
+        var bpmOverride: Double?
+        var keyOverride: String?
     }
 
     private func currentClassifySnapshot() -> ClassificationSnapshot {
@@ -383,7 +394,9 @@ struct DetailPane: View {
             onsets: editableOnsets,
             loopRange: loopRange,
             bpmText: bpmOverrideText,
-            keyText: keyOverrideText
+            keyText: keyOverrideText,
+            bpmOverride: committedBpmOverride,
+            keyOverride: committedKeyOverride
         )
     }
 
@@ -393,6 +406,8 @@ struct DetailPane: View {
         editableOnsets = snapshot.onsets
         loopRange = snapshot.loopRange
         player.loopRegion = loopRange
+        committedBpmOverride = snapshot.bpmOverride
+        committedKeyOverride = snapshot.keyOverride
         bpmOverrideText = snapshot.bpmText
         keyOverrideText = snapshot.keyText
         isRestoringClassifyHistory = false
@@ -406,6 +421,7 @@ struct DetailPane: View {
 
     private func loadEdits() {
         guard activeSamplePath == sample.path else { return }
+        loadEditsTask?.cancel()
         suppressAutoPersistEdits = true
         let path = sample.path
         let yamlURL = sample.yamlURL
@@ -416,31 +432,32 @@ struct DetailPane: View {
         classifyRedoStack.removeAll()
         loopRange = edits.loopRange
         player.loopRegion = loopRange
+        committedBpmOverride = edits.bpmOverride
+        committedKeyOverride = edits.keyOverride
         bpmOverrideText = edits.bpmOverride.map { String(format: "%.1f", $0) } ?? ""
         keyOverrideText = edits.keyOverride ?? ""
         cachedAnalyzedOnsets = []
         let placeholderOnsets = editableOnsets
 
-        Task {
+        loadEditsTask = Task {
+            await Task.yield()
+            guard !Task.isCancelled, activeSamplePath == path else { return }
+            suppressAutoPersistEdits = false
+
             let result = await Task.detached(priority: .utility) {
                 AnalysisResult.load(from: yamlURL, mode: .tagging)
             }.value
             let onsets = result?.onsetTimes ?? []
-            guard !Task.isCancelled, activeSamplePath == path else {
-                await MainActor.run { suppressAutoPersistEdits = false }
-                return
-            }
+            guard !Task.isCancelled, activeSamplePath == path else { return }
             onsetProvenance = OnsetProvenance(result)
             cachedAnalyzedOnsets = onsets
-            // Onsets added or moved while the sidecar loaded win over the loaded ones.
-            let editedWhileLoading = editableOnsets != placeholderOnsets
-            if !editedWhileLoading {
+            if editableOnsets == placeholderOnsets {
+                suppressAutoPersistEdits = true
                 editableOnsets = sanitizedOnsets(edits.effectiveOnsets(fallback: onsets))
+                await Task.yield()
+                guard !Task.isCancelled, activeSamplePath == path else { return }
+                suppressAutoPersistEdits = false
             }
-            await Task.yield()
-            guard !Task.isCancelled, activeSamplePath == path else { return }
-            suppressAutoPersistEdits = false
-            if editedWhileLoading { schedulePersistEdits() }
         }
     }
 
@@ -503,10 +520,6 @@ struct DetailPane: View {
         var values = onsets.filter(\.isFinite).filter { $0 >= 0 }
         guard let duration, duration > 0 else { return values.sorted() }
         values = values.filter { $0 <= duration * 1.05 }
-        if values.isEmpty { return values }
-        if let maxValue = values.max(), maxValue <= 1.0, duration > 1.5, values.count >= 2 {
-            values = values.map { $0 * duration }
-        }
         return values.sorted()
     }
 
@@ -517,8 +530,8 @@ struct DetailPane: View {
             path: activeSamplePath,
             onsets: onsets,
             loopRange: loopRange,
-            bpmText: bpmOverrideText,
-            keyText: keyOverrideText,
+            bpmOverride: committedBpmOverride,
+            keyOverride: committedKeyOverride,
             trackOnsets: edits.onsetTimes != nil || onsetsDiffer(onsets, from: analyzed),
             analyzedOnsets: analyzed
         )
@@ -568,11 +581,12 @@ struct DetailPane: View {
             next.loopStart = loop.lowerBound
             next.loopEnd = loop.upperBound
         }
-        if let bpm = Double(snapshot.bpmText.trimmingCharacters(in: .whitespaces)), bpm > 0 {
+        if let bpm = snapshot.bpmOverride, bpm.isFinite, bpm > 0 {
             next.bpmOverride = bpm
         }
-        let key = snapshot.keyText.trimmingCharacters(in: .whitespaces)
-        if !key.isEmpty { next.keyOverride = key }
+        if let key = snapshot.keyOverride?.trimmingCharacters(in: .whitespaces), !key.isEmpty {
+            next.keyOverride = key
+        }
         return next
     }
 
@@ -651,6 +665,8 @@ struct DetailPane: View {
         editableOnsets = sanitizedOnsets(analyzedOnsets())
         loopRange = nil
         player.loopRegion = nil
+        committedBpmOverride = nil
+        committedKeyOverride = nil
         bpmOverrideText = ""
         keyOverrideText = ""
         suppressAutoPersistEdits = false
@@ -674,6 +690,14 @@ struct DetailPane: View {
 
     private func applyScalars() {
         recordClassifyCheckpoint()
+        let trimmedBpm = bpmOverrideText.trimmingCharacters(in: .whitespaces)
+        if let bpm = Double(trimmedBpm), bpm.isFinite, bpm > 0 {
+            committedBpmOverride = bpm
+        } else if trimmedBpm.isEmpty {
+            committedBpmOverride = nil
+        }
+        let trimmedKey = keyOverrideText.trimmingCharacters(in: .whitespaces)
+        committedKeyOverride = trimmedKey.isEmpty ? nil : trimmedKey
         applyTempoKeyToPlaybackFX()
         persistEdits()
         statusMessage = "Saved classification edits"
@@ -1509,13 +1533,16 @@ private struct DetailPaneControls: View {
     private var trimControls: some View {
         HStack(spacing: 14) {
             Button("Trim Selection") {
-                runEdit { try AudioEditor.trim(
-                    url: sample.url,
-                    start: $0!.lowerBound,
-                    end: $0!.upperBound,
-                    fadeMs: fadeMs,
-                    playbackFX: playbackFX
-                ) }
+                runEdit { sel in
+                    guard let sel else { throw AudioEditor.EditError.invalidSelection }
+                    return try AudioEditor.trim(
+                        url: sample.url,
+                        start: sel.lowerBound,
+                        end: sel.upperBound,
+                        fadeMs: fadeMs,
+                        playbackFX: playbackFX
+                    )
+                }
             }
 
             HStack(spacing: 4) {

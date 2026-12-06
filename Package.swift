@@ -23,6 +23,11 @@ let package = Package(
                 .copy("Resources/proc-routines.json"),
                 .copy("Resources/default-proc-presets.json"),
             ]
-        )
+        ),
+        .testTarget(
+            name: "ButterClassifierTests",
+            dependencies: ["ButterClassifier", "ButterLite"],
+            path: "Tests/ButterClassifierTests"
+        ),
     ]
 )

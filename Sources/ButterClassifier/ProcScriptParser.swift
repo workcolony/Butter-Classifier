@@ -1,6 +1,6 @@
 import Foundation
 
-struct ProcScriptStep: Equatable, Codable, Hashable {
+struct ProcScriptStep: Equatable, Codable, Hashable, Sendable {
     let routineID: String
     let params: [String: Double]
 }
@@ -30,7 +30,7 @@ enum ProcScriptParser {
             var params: [String: Double] = [:]
             for part in parts.dropFirst() {
                 let pieces = part.split(separator: "=", maxSplits: 1).map(String.init)
-                guard pieces.count == 2, let value = Double(pieces[1]) else {
+                guard pieces.count == 2, let value = Double(pieces[1]), value.isFinite else {
                     throw ParseError.invalidLine(index + 1, "expected name=value, got \"\(part)\"")
                 }
                 params[pieces[0]] = value
