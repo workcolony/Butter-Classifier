@@ -60,4 +60,5 @@ During development you can run the app directly with `swift run` from the repo r
 - `python/build_runtime.sh` — assembles the relocatable CPython 3.12 runtime + dependencies in `Runtime/` and rewrites any Homebrew dylib references so nothing external is needed
 - `Sources/ButterClassifier/` — SwiftUI app (library index via SwiftData, analyzer runner, waveform player, editors)
 - `Tests/ButterClassifierTests/` — XCTest unit tests for sidecars, DSP, upsampling, caching, and ButterLite
+- `VERSION` / `CHANGELOG.md` — semantic version single source of truth read by `scripts/make_app.sh` for `CFBundleShortVersionString` (with `CFBundleVersion` derived from `git rev-list --count HEAD`)
 - `scripts/make_app.sh` — release build + .app assembly + ad-hoc signing

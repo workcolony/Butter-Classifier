@@ -10,6 +10,9 @@ cd "$PROJECT_DIR"
 
 APP_NAME="ButterClassifier"
 APP_DIR="$PROJECT_DIR/build/$APP_NAME.app"
+APP_VERSION="$(tr -d '[:space:]' < "$PROJECT_DIR/VERSION" 2>/dev/null || echo "1.0.0")"
+APP_VERSION="${APP_VERSION:-1.0.0}"
+BUILD_NUMBER="$(git -C "$PROJECT_DIR" rev-list --count HEAD 2>/dev/null || echo "1")"
 
 if [ ! -x "$PROJECT_DIR/Runtime/python/bin/python3" ]; then
     echo "Runtime not built yet; running python/build_runtime.sh first..."
@@ -27,7 +30,7 @@ chmod +x scripts/build_icon.sh
 echo "==> Building Swift app (release)..."
 swift build -c release
 
-echo "==> Assembling $APP_NAME.app..."
+echo "==> Assembling $APP_NAME.app (v$APP_VERSION build $BUILD_NUMBER)..."
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/analyzer"
 
@@ -55,9 +58,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>$APP_VERSION</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>$BUILD_NUMBER</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>CFBundleIconFile</key>
