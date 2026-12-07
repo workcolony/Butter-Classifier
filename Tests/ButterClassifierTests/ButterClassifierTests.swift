@@ -235,4 +235,42 @@ final class ButterClassifierTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - 8. Bundled JSON Resource Lookup
+
+    func testAppResourcesFindsAllBundledJSONAndMissingReturnsNil() {
+        let resourceNames = [
+            "tag-token-rules",
+            "proc-routines",
+            "default-proc-presets",
+            "default-tagzone-preset",
+        ]
+        for name in resourceNames {
+            let url = AppResources.url(forResource: name, withExtension: "json")
+            XCTAssertNotNil(url, "Expected bundled resource \(name).json to resolve")
+            if let url {
+                XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "Missing file at \(url.path)")
+            }
+        }
+
+        XCTAssertNil(AppResources.url(forResource: "definitely-does-not-exist", withExtension: "json"))
+        XCTAssertFalse(ProcCatalog.shared.groups.isEmpty)
+
+        let sample = SampleFile(
+            path: "/tmp/808_kick_128bpm.wav",
+            name: "808_kick_128bpm.wav",
+            folderPath: "/tmp",
+            watchedFolderPath: "/tmp",
+            modifiedAt: Date(),
+            fileSize: 1024
+        )
+        let suggestions = TagSuggester.suggest(
+            for: sample,
+            analysis: nil,
+            preset: TagZonePreset(name: "everything"),
+            userVocabulary: [],
+            mode: .metadataOnly
+        )
+        XCTAssertFalse(suggestions.isEmpty, "Expected TagSuggester to produce filename suggestions for 808 kick")
+    }
 }

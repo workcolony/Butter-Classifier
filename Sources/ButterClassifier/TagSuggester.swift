@@ -430,30 +430,11 @@ enum TagSuggester {
     }
 
     private static func loadTokenRulesOnce() -> TokenRules {
-        var candidateURLs: [URL] = []
-        if let url = Bundle.main.url(forResource: "tag-token-rules", withExtension: "json") {
-            candidateURLs.append(url)
-        }
-        if let url = Bundle.module.url(forResource: "tag-token-rules", withExtension: "json") {
-            candidateURLs.append(url)
-        }
-        if let resourceURL = Bundle.main.resourceURL {
-            candidateURLs.append(resourceURL.appendingPathComponent("tag-token-rules.json"))
-            candidateURLs.append(
-                resourceURL
-                    .appendingPathComponent("ButterClassifier_ButterClassifier.bundle")
-                    .appendingPathComponent("tag-token-rules.json")
-            )
-        }
-
-        for url in candidateURLs {
-            guard let data = try? Data(contentsOf: url),
-                  let rules = try? JSONDecoder().decode(TokenRules.self, from: data) else {
-                continue
-            }
+        if let url = AppResources.url(forResource: "tag-token-rules", withExtension: "json"),
+           let data = try? Data(contentsOf: url),
+           let rules = try? JSONDecoder().decode(TokenRules.self, from: data) {
             return rules
         }
-
         return fallbackTokenRules()
     }
 

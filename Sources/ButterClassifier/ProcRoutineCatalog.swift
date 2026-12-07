@@ -63,8 +63,7 @@ struct ProcCatalog: Codable, Sendable {
     ])
 
     static let shared: ProcCatalog = {
-        if let url = Bundle.main.url(forResource: "proc-routines", withExtension: "json")
-            ?? Bundle.module.url(forResource: "proc-routines", withExtension: "json"),
+        if let url = AppResources.url(forResource: "proc-routines", withExtension: "json"),
            let data = try? Data(contentsOf: url),
            let catalog = try? JSONDecoder().decode(ProcCatalog.self, from: data),
            !catalog.groups.isEmpty {

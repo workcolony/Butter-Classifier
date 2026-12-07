@@ -38,8 +38,12 @@ cp ".build/release/$APP_NAME" "$APP_DIR/Contents/MacOS/$APP_NAME"
 cp "Sources/ButterClassifier/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 
 RESOURCE_BUNDLE=".build/release/${APP_NAME}_${APP_NAME}.bundle"
-if [ -d "$RESOURCE_BUNDLE" ]; then
+if [ -d "$RESOURCE_BUNDLE/Contents/Resources" ]; then
+    cp "$RESOURCE_BUNDLE/Contents/Resources"/*.json "$APP_DIR/Contents/Resources/" 2>/dev/null || true
+elif [ -d "$RESOURCE_BUNDLE" ]; then
     cp "$RESOURCE_BUNDLE"/*.json "$APP_DIR/Contents/Resources/" 2>/dev/null || true
+else
+    cp Sources/ButterClassifier/Resources/*.json "$APP_DIR/Contents/Resources/" 2>/dev/null || true
 fi
 
 cat > "$APP_DIR/Contents/Info.plist" <<PLIST

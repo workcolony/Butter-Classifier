@@ -147,8 +147,7 @@ final class ProcPresetStore: ObservableObject {
     }
 
     private static func loadBundledDefault() -> [ProcPreset]? {
-        guard let url = Bundle.main.url(forResource: "default-proc-presets", withExtension: "json")
-            ?? Bundle.module.url(forResource: "default-proc-presets", withExtension: "json"),
+        guard let url = AppResources.url(forResource: "default-proc-presets", withExtension: "json"),
               let data = try? Data(contentsOf: url),
               let presets = try? JSONDecoder().decode([ProcPreset].self, from: data) else {
             return nil

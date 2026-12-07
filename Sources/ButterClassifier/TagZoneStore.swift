@@ -115,8 +115,7 @@ final class TagZoneStore: ObservableObject {
     }
 
     private static func loadBundledDefault() -> TagZonePreset? {
-        guard let url = Bundle.main.url(forResource: "default-tagzone-preset", withExtension: "json")
-            ?? Bundle.module.url(forResource: "default-tagzone-preset", withExtension: "json"),
+        guard let url = AppResources.url(forResource: "default-tagzone-preset", withExtension: "json"),
               let data = try? Data(contentsOf: url),
               let preset = try? JSONDecoder().decode(TagZonePreset.self, from: data) else {
             return nil

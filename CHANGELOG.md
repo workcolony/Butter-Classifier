@@ -4,6 +4,15 @@ All notable changes to Butter Classifier are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-06
+
+### Fixed
+- Fixed an `EXC_BREAKPOINT (SIGTRAP)` crash in SwiftPM's `Bundle.module` accessor when launching packaged `.app` builds away from the compile-time `.build/` directory by introducing `AppResources.url(forResource:withExtension:)` and removing all `Bundle.module` call sites (`TagSuggester`, `ProcRoutineCatalog`, `ProcPresetStore`, `TagZoneStore`).
+- Hardened JSON resource copying in `scripts/make_app.sh` to handle both nested and flat SwiftPM `.bundle` layouts with a direct fallback to `Sources/ButterClassifier/Resources/`.
+
+### Added
+- Added `testAppResourcesFindsAllBundledJSONAndMissingReturnsNil` in `ButterClassifierTests`.
+
 ## [1.0.0] - 2026-12-06
 
 ### Added
